@@ -7,7 +7,7 @@ import math
 import statistics
 from collections import defaultdict
 
-from .report import first_number, paren_pct
+from .report import first_number, paren_pct, parse_duration, percent_in
 
 
 def _round(x, n=2):
@@ -19,8 +19,8 @@ def analyze(parsed, rules):
     deals = parsed["deals"]
     summ = parsed["summary"]
     if not trades:
-        return {"error": "Δεν βρέθηκαν συναλλαγές στην αναφορά. Αν το MT5 είναι σε άλλη γλώσσα, άλλαξέ το σε English "
-                         "και ξανατρέξε το τεστ. Αν δεν είναι αυτό, το EA δεν έκανε καμία συναλλαγή."}
+        return {"error": "Δεν βρέθηκαν συναλλαγές στην αναφορά. Είτε το EA δεν έκανε καμία συναλλαγή είτε η αναφορά είναι σε γλώσσα "
+                         "που δεν υποστηρίζεται ακόμα (υποστηρίζονται αγγλικά και ελληνικά). Στείλε μου την αναφορά."}
 
     start = parsed.get("initial_deposit") or rules["start_balance"]
     nets = [t["net"] for t in trades]
@@ -95,6 +95,17 @@ def analyze(parsed, rules):
     rep_equity_dd = first_number(summ.get("equity drawdown maximal"))
     rep_equity_dd_pct = paren_pct(summ.get("equity drawdown maximal"))
     rep_balance_dd = first_number(summ.get("balance drawdown maximal"))
+    # Το MT5 υπολογίζει profit factor και ποσοστό επιτυχίας με δικό του τρόπο. Τα δείχνουμε όπως τα δείχνει η αναφορά.
+    gp, gl = first_number(summ.get("gross profit")), first_number(summ.get("gross loss"))
+    if gp is not None and gl:
+        pf = gp / abs(gl)
+    rep_win_rate = paren_pct(summ.get("profit trades"))
+    rep_equity_abs = first_number(summ.get("equity drawdown absolute"))
+    rep_min_hold = parse_duration(summ.get("min hold"))
+    quality = percent_in(summ.get("history quality"))
+    commission_total = sum(d["commission"] for d in deals if d["type"] in ("buy", "sell"))
+    swap_total = sum(d["swap"] for d in deals if d["type"] in ("buy", "sell"))
+    gross_before_costs = net_profit - commission_total - swap_total
 
     buys = sum(1 for t in trades if t["type"] == "buy")
     sells = sum(1 for t in trades if t["type"] == "sell")
@@ -104,8 +115,9 @@ def analyze(parsed, rules):
         "net_profit": _round(net_profit),
         "net_profit_pct": _round(net_profit / start * 100),
         "profit_factor": _round(pf),
+        "profit_factor_raw": round(pf, 4) if pf is not None else None,
         "trades": n,
-        "win_rate": _round(len(wins) / n * 100, 1),
+        "win_rate": _round(rep_win_rate if rep_win_rate is not None else len(wins) / n * 100, 1),
         "avg_win": _round(statistics.mean(wins)) if wins else 0,
         "avg_loss": _round(statistics.mean(losses)) if losses else 0,
         "expected_payoff": _round(net_profit / n),
@@ -116,6 +128,12 @@ def analyze(parsed, rules):
         "report_equity_dd_abs": _round(rep_equity_dd),
         "report_equity_dd_pct": _round(rep_equity_dd_pct),
         "report_balance_dd_abs": _round(rep_balance_dd),
+        "report_equity_dd_from_start": _round(rep_equity_abs),
+        "report_min_hold_sec": rep_min_hold,
+        "history_quality_pct": quality,
+        "commission_total": _round(commission_total),
+        "swap_total": _round(swap_total),
+        "gross_before_costs": _round(gross_before_costs),
         "min_balance": _round(min_balance),
         "worst_day": str(worst_day) if worst_day else "",
         "worst_day_loss": _round(worst_day_loss),
@@ -150,7 +168,12 @@ def evaluate(m, rules):
     eq_dd = m["report_equity_dd_abs"]
 
     # 1. Ελάχιστη διάρκεια συναλλαγής
-    if m["short_trades"] == 0:
+    rmh = m.get("report_min_hold_sec")
+    if rmh is not None and rmh >= rules["min_hold_sec"] and m["short_trades"] == 0:
+        add("Ελάχιστη διάρκεια συναλλαγής", "PASS",
+            f"Η μικρότερη διάρκεια θέσης στην αναφορά είναι {rmh // 3600}:{rmh % 3600 // 60:02d}:{rmh % 60:02d}. "
+            f"Το όριο είναι {rules['min_hold_sec']} δευτερόλεπτα.")
+    elif m["short_trades"] == 0:
         add("Ελάχιστη διάρκεια συναλλαγής", "PASS", f"Καμία συναλλαγή κάτω από {rules['min_hold_sec']} δευτερόλεπτα.")
     else:
         add("Ελάχιστη διάρκεια συναλλαγής", "FAIL",
@@ -179,19 +202,27 @@ def evaluate(m, rules):
     trailing_dd = eq_dd if eq_dd is not None else m["balance_dd_abs"]
     floor = start - max_limit
     mode = rules["max_dd_mode"]
+    eq_start = m.get("report_equity_dd_from_start")
+    if eq_start is not None:
+        static_ok = eq_start <= max_limit
+        static_text = f"Το equity δεν έπεσε ποτέ περισσότερο από {eq_start:.2f} κάτω από το αρχικό κεφάλαιο (όριο {max_limit:.2f})."
+    else:
+        static_ok = m["min_balance"] >= floor
+        static_text = f"Το balance έφτασε το πολύ στο {m['min_balance']:.2f} (στατικό όριο {floor:.2f}). Το equity δεν είναι γνωστό."
+    trail_text = f"Από την κορυφή το μέγιστο drawdown ήταν {trailing_dd:.2f} (όριο {max_limit:.2f})."
     if trailing_dd <= max_limit:
         add("Συνολικό όριο ζημιάς", "PASS",
             f"Το μέγιστο drawdown ({trailing_dd:.2f}) είναι κάτω από το όριο ({max_limit:.2f}). Ισχύει είτε static είτε trailing.")
-    elif m["min_balance"] < floor:
-        add("Συνολικό όριο ζημιάς", "FAIL",
-            f"Το balance έπεσε στο {m['min_balance']:.2f}, κάτω από το όριο {floor:.2f}.")
+    elif not static_ok:
+        add("Συνολικό όριο ζημιάς", "FAIL", f"Παραβιάζει ακόμα και το static όριο. {static_text}")
     elif mode == "trailing":
-        add("Συνολικό όριο ζημιάς", "FAIL",
-            f"Με trailing όριο το drawdown ({trailing_dd:.2f}) ξεπερνά το όριο ({max_limit:.2f}).")
+        add("Συνολικό όριο ζημιάς", "FAIL", f"Με trailing όριο παραβιάζεται. {trail_text}")
+    elif mode == "static":
+        add("Συνολικό όριο ζημιάς", "PASS", f"Με static όριο περνά. {static_text} (Με trailing όριο θα παραβιαζόταν: {trail_text})")
     else:
         add("Συνολικό όριο ζημιάς", "WARN",
-            f"Το drawdown ({trailing_dd:.2f}) ξεπερνά το όριο ({max_limit:.2f}) αν ο κανόνας είναι trailing (ακολουθεί την κορυφή). "
-            f"Το balance δεν έπεσε κάτω από το static όριο {floor:.2f}. Η NLF έχει αντικρουόμενες πληροφορίες: ρώτα την υποστήριξη.")
+            f"Με static όριο περνά: {static_text} Με trailing όριο (ακολουθεί την κορυφή) παραβιάζεται: {trail_text} "
+            "Η NLF έχει αντικρουόμενες πληροφορίες: ρώτα την υποστήριξη ποιο ισχύει.")
 
     # 4. Κίνδυνος ανά trade
     if m["worst_trade_pct"] > rules["risk_per_trade_pct"]:
@@ -220,11 +251,31 @@ def evaluate(m, rules):
         f"{m['qualifying_wins']} συναλλαγές με κέρδος τουλάχιστον {m['qualifying_amount']:.2f}. Χρειάζονται {need} (και να κλείνουν πριν ανοίξει η επόμενη).")
 
     # 7. Κριτήρια αξιοπιστίας
-    pf = m["profit_factor"]
+    pf = m.get("profit_factor_raw", m["profit_factor"])
     if pf is None or pf < rules["min_profit_factor"]:
-        add("Profit factor (κέρδη ÷ ζημιές)", "FAIL", f"{pf} (ζητάμε πάνω από {rules['min_profit_factor']}).")
+        add("Profit factor (κέρδη ÷ ζημιές)", "FAIL", f"{pf} (ζητάμε τουλάχιστον {rules['min_profit_factor']}).")
+    elif pf < rules["min_profit_factor"] + 0.1:
+        add("Profit factor (κέρδη ÷ ζημιές)", "WARN",
+            f"{pf}. Περνά οριακά (ζητάμε τουλάχιστον {rules['min_profit_factor']}). Μικρή αύξηση κόστους μπορεί να το κατεβάσει.")
     else:
-        add("Profit factor (κέρδη ÷ ζημιές)", "PASS", f"{pf} (ζητάμε πάνω από {rules['min_profit_factor']}).")
+        add("Profit factor (κέρδη ÷ ζημιές)", "PASS", f"{pf} (ζητάμε τουλάχιστον {rules['min_profit_factor']}).")
+
+    q = m.get("history_quality_pct")
+    if q is None:
+        add("Ποιότητα ιστορικού", "INFO", "Η αναφορά δεν δίνει ποιότητα ιστορικού.")
+    elif q < rules["min_history_quality"]:
+        add("Ποιότητα ιστορικού", "WARN",
+            f"Μόνο {q:g}% των δεδομένων είναι πραγματικά ticks (ζητάμε τουλάχιστον {rules['min_history_quality']}%). "
+            "Το υπόλοιπο φτιάχνεται από το MT5 και το αποτέλεσμα είναι λιγότερο αξιόπιστο.")
+    else:
+        add("Ποιότητα ιστορικού", "PASS", f"{q:g}% πραγματικά ticks.")
+
+    if m["gross_before_costs"] and m["gross_before_costs"] > 0:
+        costs = -(m["commission_total"] + m["swap_total"])
+        share = costs / m["gross_before_costs"] * 100
+        add("Κόστη (προμήθειες και swap)", "WARN" if share > 20 else "INFO",
+            f"Προμήθειες {m['commission_total']:.2f} και swap {m['swap_total']:.2f}. Είναι {share:.1f}% του κέρδους πριν τα κόστη. "
+            "Με μεγαλύτερο spread ή swap το αποτέλεσμα μειώνεται.")
 
     if m["trades"] < rules["min_trades"]:
         add("Αριθμός συναλλαγών", "FAIL",

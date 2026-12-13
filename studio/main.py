@@ -199,7 +199,7 @@ class MainWindow(QMainWindow):
         bottom.addStretch()
         layout.addLayout(bottom)
         note = QLabel("Κλείσε το MT5 πριν την εκκίνηση. Η εφαρμογή το ανοίγει μόνη της για κάθε τεστ και το κλείνει στο τέλος. "
-                      "Το MT5 πρέπει να είναι σε English και να έχει ήδη συνδεθεί στον λογαριασμό σου μία φορά.")
+                      "Το MT5 πρέπει να έχει ήδη συνδεθεί στον λογαριασμό σου μία φορά.")
         note.setWordWrap(True)
         note.setStyleSheet("color:#9aabba;")
         layout.addWidget(note)
@@ -404,6 +404,8 @@ class MainWindow(QMainWindow):
                               f"Συναλλαγές: {m['trades']} · Win rate: {m['win_rate']}%",
                           f"Μέσο κέρδος: {m['avg_win']} · Μέση ζημιά: {m['avg_loss']} · Μεγαλύτερη σειρά ζημιών: {m['longest_losing_streak']}",
                           f"Buy: {m['buys']} · Sell: {m['sells']} · Ποιότητα ιστορικού: {m['history_quality']}",
+                          f"Max equity drawdown από την κορυφή: {m['report_equity_dd_abs']} ({m['report_equity_dd_pct']}%) · "
+                          f"Προμήθειες: {m['commission_total']} · Swap: {m['swap_total']}",
                           "Κέρδος ανά μήνα: " + ", ".join(f"{k}: {v}" for k, v in m["months"].items()),
                           "", "Υπενθύμιση: ένα καλό backtest δεν εγγυάται μελλοντικό κέρδος."]
             elif "error" in m:
@@ -630,6 +632,7 @@ class MainWindow(QMainWindow):
         form.addRow("Αριθμός τέτοιων trades", ispin("qualifying_wins_needed", 0, 1000))
         form.addRow("Ελάχιστο profit factor", dspin("min_profit_factor", 0.5, 10))
         form.addRow("Ελάχιστος αριθμός συναλλαγών", ispin("min_trades", 0, 100000))
+        form.addRow("Ελάχιστο % πραγματικών ticks στο ιστορικό", ispin("min_history_quality", 0, 100))
         layout.addWidget(group)
         btns = QHBoxLayout()
         save = QPushButton("Αποθήκευση κανόνων")

@@ -26,6 +26,7 @@ DEFAULT_RULES = {
     "qualifying_wins_needed": 10,
     "min_profit_factor": 1.30,
     "min_trades": 200,
+    "min_history_quality": 90,
 }
 
 DEFAULT_SETTINGS = {

@@ -1,12 +1,53 @@
 """Διαβάζει την αναφορά HTML του MT5 Strategy Tester.
 
-Σημαντικό: η αναφορά MT5 γράφεται στη γλώσσα του terminal. Ο αναγνώστης περιμένει ΑΓΓΛΙΚΑ
-(buy, sell, in, out). Αν το MT5 είναι σε άλλη γλώσσα, άλλαξέ το σε English."""
+Οι ετικέτες της περίληψης γράφονται στη γλώσσα του MT5. Υποστηρίζονται αγγλικά και ελληνικά.
+Στον πίνακα συναλλαγών οι λέξεις buy, sell, in, out είναι αγγλικές (επιβεβαιώθηκε σε ελληνικό MT5)."""
 import re
+import unicodedata
 from datetime import datetime
 from html.parser import HTMLParser
 
 from .mt5 import read_text_any
+
+def fold(text):
+    """Πεζά και χωρίς τόνους, για σύγκριση ετικετών."""
+    t = unicodedata.normalize("NFD", str(text).lower())
+    return "".join(c for c in t if unicodedata.category(c) != "Mn").strip()
+
+
+# Κανονικό όνομα: [ονόματα στην αναφορά]. Όλα χωρίς τόνους.
+ALIASES = {
+    "expert": ["expert", "ειδικος συμβουλος"],
+    "symbol": ["symbol", "συμβολο"],
+    "period": ["period", "περιοδος"],
+    "initial deposit": ["initial deposit", "αρχικη καταθεση"],
+    "history quality": ["history quality", "ποιοτητα ιστορικων δεδομενων"],
+    "total net profit": ["total net profit", "συνολικο μικτο κερδος"],
+    "balance drawdown absolute": ["balance drawdown absolute", "απολυτη μειωση υπολοιπου"],
+    "equity drawdown absolute": ["equity drawdown absolute", "απολυτη μειωση καθαρης αξιας"],
+    "balance drawdown maximal": ["balance drawdown maximal", "μεγιστη πτωση υπολοιπου"],
+    "equity drawdown maximal": ["equity drawdown maximal", "μεγιστη πτωση καθαρης αξιας"],
+    "profit factor": ["profit factor", "συντελεστης κεδους", "συντελεστης κερδους"],
+    "total trades": ["total trades", "συνολο συναλλαγων"],
+    "gross profit": ["gross profit", "μικτο κερδος"],
+    "gross loss": ["gross loss", "μικτες απωλειες"],
+    "profit trades": ["profit trades (% of total)", "συναλλαγες με κερδος (% του συνολου)"],
+    "min hold": ["minimal position holding time", "min position holding time", "minimum position holding time",
+                 "ελαχιστος χρονος κρατησης θεσης"],
+}
+_REVERSE = {fold(a): canon for canon, names in ALIASES.items() for a in names}
+
+
+def parse_duration(text):
+    """'108:55:00' -> δευτερόλεπτα."""
+    m = re.match(r"^\s*(\d+):(\d{1,2}):(\d{1,2})\s*$", str(text or ""))
+    return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3)) if m else None
+
+
+def percent_in(text):
+    m = re.search(r"(\d+(?:[.,]\d+)?)\s*%", str(text or ""))
+    return float(m.group(1).replace(",", ".")) if m else None
+
 
 DT_RE = re.compile(r"^\d{4}\.\d{2}\.\d{2} \d{2}:\d{2}(:\d{2})?$")
 
@@ -90,7 +131,8 @@ def parse_report(path):
     for cells in rows:
         for i, c in enumerate(cells[:-1]):
             if c.endswith(":") and len(c) > 2:
-                key = c[:-1].strip().lower()
+                key = fold(c[:-1])
+                key = _REVERSE.get(key, key)
                 if key not in summary:
                     summary[key] = cells[i + 1]
 
