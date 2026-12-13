@@ -57,6 +57,11 @@ def list_runs(limit=500):
             "SELECT * FROM runs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()]
 
 
+def delete_run(run_id):
+    with _con() as con:
+        con.execute("DELETE FROM runs WHERE id=?", (run_id,))
+
+
 def get_run(run_id):
     with _con() as con:
         con.row_factory = sqlite3.Row

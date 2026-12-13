@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -16,8 +17,8 @@ from PySide6.QtWidgets import (
 from . import APP_TITLE, VERSION
 from .analysis import render_markdown
 from .changelog import CHANGES
-from .config import DEFAULT_RULES, load_config, save_config
-from .database import add_run, get_run, init_db, list_runs, update_run
+from .config import DEFAULT_RULES, JOBS_DIR, load_config, save_config
+from .database import add_run, delete_run, get_run, init_db, list_runs, update_run
 from .mt5 import find_data_dir, list_symbols, validate_terminal
 from .runner import analyze_existing, run_job
 
@@ -330,7 +331,13 @@ class MainWindow(QMainWindow):
         b4 = QPushButton("Ανανέωση")
         b4.setObjectName("secondary")
         b4.clicked.connect(self.refresh_results)
-        for b in (b1, b2, b3, b4):
+        b5 = QPushButton("Διαγραφή επιλεγμένων")
+        b5.setObjectName("secondary")
+        b5.clicked.connect(self.delete_selected)
+        b6 = QPushButton("Καθαρισμός αποτυχημένων")
+        b6.setObjectName("secondary")
+        b6.clicked.connect(self.delete_failed)
+        for b in (b1, b2, b3, b4, b5, b6):
             top.addWidget(b)
         top.addStretch()
         layout.addLayout(top)
@@ -340,6 +347,7 @@ class MainWindow(QMainWindow):
         self.results.horizontalHeader().setStretchLastSection(True)
         self.results.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.results.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.results.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.results.itemSelectionChanged.connect(self.show_details)
         layout.addWidget(self.results, 3)
         self.details = QPlainTextEdit()
@@ -430,6 +438,56 @@ class MainWindow(QMainWindow):
                 QMessageBox.information(self, "Αναφορά", run["report_path"])
         else:
             QMessageBox.information(self, "Αναφορά", "Δεν υπάρχει αρχείο αναφοράς για αυτή τη γραμμή.")
+
+    @staticmethod
+    def _job_dir_of(run):
+        """Φάκελος αρχείων του τεστ. Μόνο μέσα στον φάκελο jobs της εφαρμογής. Ποτέ αρχεία του χρήστη."""
+        for key in ("report_path", "ini_path"):
+            p = run.get(key)
+            if p:
+                d = Path(p).resolve().parent
+                if d.parent == JOBS_DIR.resolve():
+                    return d
+        return None
+
+    def delete_runs(self, run_ids):
+        for rid in run_ids:
+            run = get_run(rid)
+            if not run:
+                continue
+            d = self._job_dir_of(run)
+            if d:
+                shutil.rmtree(d, ignore_errors=True)
+            delete_run(rid)
+        self.details.clear()
+        self.refresh_results()
+
+    def delete_selected(self):
+        if self.worker:
+            QMessageBox.information(self, "Ουρά σε εξέλιξη", "Περίμενε να τελειώσει η ουρά ή πάτα Στοπ.")
+            return
+        rows = sorted({i.row() for i in self.results.selectedIndexes()})
+        ids = [self._rows[r]["id"] for r in rows if r < len(self._rows)]
+        if not ids:
+            QMessageBox.information(self, "Διαγραφή", "Διάλεξε πρώτα μία ή περισσότερες γραμμές.")
+            return
+        if QMessageBox.question(self, "Διαγραφή", f"Να διαγραφούν {len(ids)} τεστ; Σβήνονται και τα αρχεία τους "
+                                "από τον φάκελο της εφαρμογής. Τα δικά σου αρχεία δεν αγγίζονται.") == QMessageBox.StandardButton.Yes:
+            self.delete_runs(ids)
+            self.log.appendPlainText(f"Διαγράφηκαν {len(ids)} τεστ.")
+
+    def delete_failed(self):
+        if self.worker:
+            QMessageBox.information(self, "Ουρά σε εξέλιξη", "Περίμενε να τελειώσει η ουρά ή πάτα Στοπ.")
+            return
+        ids = [r["id"] for r in self._rows if r["status"] != "Ολοκληρώθηκε"]
+        if not ids:
+            QMessageBox.information(self, "Καθαρισμός", "Δεν υπάρχουν αποτυχημένα τεστ.")
+            return
+        if QMessageBox.question(self, "Καθαρισμός", f"Να διαγραφούν {len(ids)} τεστ που δεν ολοκληρώθηκαν;"
+                                ) == QMessageBox.StandardButton.Yes:
+            self.delete_runs(ids)
+            self.log.appendPlainText(f"Διαγράφηκαν {len(ids)} αποτυχημένα τεστ.")
 
     def export_md(self):
         runs = []
