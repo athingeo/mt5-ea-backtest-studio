@@ -1,0 +1,256 @@
+"""Όλα όσα αγγίζουν το MetaTrader 5: φάκελοι, μεταγλώττιση, αρχείο ρυθμίσεων, εκκίνηση tester."""
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+IS_WIN = sys.platform.startswith("win")
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WIN else 0
+
+# Τρεις τρόποι να γράψεις τη διαδρομή του EA στο αρχείο ρυθμίσεων.
+# Η τεκμηρίωση της MetaQuotes δίνει παράδειγμα σχετικό με τον φάκελο MQL5\Experts.
+# Αν ο πρώτος δεν δουλέψει στο δικό σου MT5, η εφαρμογή δοκιμάζει αυτόματα τους επόμενους.
+EA_STYLES = [
+    "{rel}.ex5",
+    "Experts\\{rel}.ex5",
+    "{rel}",
+]
+EA_SUBFOLDER = "BacktestStudio"
+
+
+def safe_name(text):
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", text) or "EA"
+
+
+def validate_terminal(path):
+    p = Path(path)
+    return p.exists() and p.is_file() and p.name.lower() in ("terminal64.exe", "terminal.exe")
+
+
+def read_text_any(path):
+    data = Path(path).read_bytes()
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return data.decode("utf-16", errors="ignore")
+    if data[:3] == b"\xef\xbb\xbf":
+        return data[3:].decode("utf-8", errors="ignore")
+    if b"\x00" in data[:200]:
+        return data.decode("utf-16-le", errors="ignore")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data.decode("cp1252", errors="ignore")
+
+
+def _norm(p):
+    return os.path.normcase(os.path.normpath(str(p).strip().strip("﻿"))).rstrip("\\/")
+
+
+def find_data_dir(terminal_path):
+    """Φάκελος δεδομένων του terminal (εκεί που βρίσκεται το MQL5).
+    Κανονική εγκατάσταση: %APPDATA%\\MetaQuotes\\Terminal\\<id> (το origin.txt γράφει τον φάκελο εγκατάστασης).
+    Portable εγκατάσταση: ο φάκελος εγκατάστασης."""
+    install = Path(terminal_path).parent
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        root = Path(appdata) / "MetaQuotes" / "Terminal"
+        if root.is_dir():
+            for origin in root.glob("*/origin.txt"):
+                try:
+                    first = read_text_any(origin).strip().splitlines()[0]
+                except Exception:
+                    continue
+                if _norm(first) == _norm(install):
+                    return origin.parent
+    if (install / "MQL5").is_dir():
+        return install
+    return None
+
+
+def process_running(image_name):
+    """True/False αν τρέχει διεργασία με αυτό το όνομα. None αν δεν μπορεί να ελεγχθεί."""
+    if not IS_WIN:
+        return None
+    try:
+        out = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {image_name}", "/FO", "CSV", "/NH"],
+                             capture_output=True, text=True, timeout=20, creationflags=NO_WINDOW).stdout
+        return image_name.lower() in out.lower()
+    except Exception:
+        return None
+
+
+def terminal_running(terminal_path):
+    """True αν τρέχει ήδη MT5 από τον ίδιο φάκελο. Δύο αντίγραφα από τον ίδιο φάκελο δεν τρέχουν μαζί."""
+    if not IS_WIN:
+        return False
+    try:
+        name = Path(terminal_path).name
+        cmd = ["powershell", "-NoProfile", "-Command",
+               f"(Get-CimInstance Win32_Process -Filter \"name='{name}'\").ExecutablePath"]
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=30, creationflags=NO_WINDOW).stdout
+        mine = _norm(terminal_path)
+        return any(_norm(line) == mine for line in out.splitlines() if line.strip())
+    except Exception:
+        return False
+
+
+def find_metaeditor(terminal_path):
+    folder = Path(terminal_path).parent
+    for name in ("MetaEditor64.exe", "metaeditor64.exe", "MetaEditor.exe", "metaeditor.exe"):
+        c = folder / name
+        if c.exists():
+            return c
+    return None
+
+
+def prepare_ea(ea_path, terminal_path, log=print):
+    """Αντιγράφει (ή μεταγλωττίζει) το EA στον φάκελο δεδομένων του MT5.
+    Επιστρέφει το σχετικό όνομα χωρίς επέκταση, π.χ. BacktestStudio\\MyEA."""
+    data = find_data_dir(terminal_path)
+    if data is None:
+        raise RuntimeError("Δεν βρέθηκε ο φάκελος δεδομένων αυτού του MT5. Άνοιξε το MT5 μία φορά κανονικά και ξαναδοκίμασε.")
+    experts = data / "MQL5" / "Experts" / EA_SUBFOLDER
+    experts.mkdir(parents=True, exist_ok=True)
+    ea = Path(ea_path)
+    base = safe_name(ea.stem)
+    if ea.suffix.lower() == ".ex5":
+        shutil.copy2(ea, experts / f"{base}.ex5")
+        return f"{EA_SUBFOLDER}\\{base}"
+    if ea.suffix.lower() != ".mq5":
+        raise ValueError("Το EA πρέπει να είναι αρχείο .ex5 ή .mq5.")
+    metaeditor = find_metaeditor(terminal_path)
+    if not metaeditor:
+        raise FileNotFoundError("Δεν βρέθηκε το MetaEditor δίπλα στο MT5. Χρειάζεται για αρχεία .mq5.")
+    source = experts / f"{base}.mq5"
+    shutil.copy2(ea, source)
+    compiled = experts / f"{base}.ex5"
+    if compiled.exists():
+        compiled.unlink()
+    logfile = experts / f"{base}_compile.log"
+    started = time.time()
+    subprocess.run([str(metaeditor), f"/compile:{source}", f"/log:{logfile}"],
+                   capture_output=True, text=True, timeout=300, creationflags=NO_WINDOW)
+    text = read_text_any(logfile) if logfile.exists() else ""
+    m = re.search(r"(\d+)\s+error", text)
+    errors = int(m.group(1)) if m else None
+    ok = compiled.exists() and compiled.stat().st_mtime >= started - 2 and (errors in (0, None))
+    if not ok:
+        raise RuntimeError("Η μεταγλώττιση του .mq5 απέτυχε.\n" + text[-1800:])
+    log(f"Μεταγλώττιση OK: {compiled.name}")
+    return f"{EA_SUBFOLDER}\\{base}"
+
+
+def copy_set_file(set_path, terminal_path):
+    """Αντιγράφει αρχείο .set στο MQL5\\Profiles\\Tester. Επιστρέφει μόνο το όνομα αρχείου."""
+    data = find_data_dir(terminal_path)
+    dest_dir = data / "MQL5" / "Profiles" / "Tester"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    name = safe_name(Path(set_path).stem) + ".set"
+    shutil.copy2(set_path, dest_dir / name)
+    return name
+
+
+def make_tester_ini(expert_value, symbol, timeframe, date_from, date_to,
+                    deposit, currency, leverage, model, report_name, set_name=None):
+    lines = [
+        "[Tester]",
+        f"Expert={expert_value}",
+    ]
+    if set_name:
+        lines.append(f"ExpertParameters={set_name}")
+    lines += [
+        f"Symbol={symbol}",
+        f"Period={timeframe}",
+        f"Model={model}",
+        f"FromDate={date_from.replace('-', '.')}",
+        f"ToDate={date_to.replace('-', '.')}",
+        "ForwardMode=0",
+        f"Deposit={deposit}",
+        f"Currency={currency}",
+        f"Leverage={leverage}",
+        "Optimization=0",
+        "Visual=0",
+        "UseLocal=1",
+        "UseRemote=0",
+        "UseCloud=0",
+        f"Report={report_name}",
+        "ReplaceReport=1",
+        "ShutdownTerminal=1",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def find_report(terminal_path, report_name, since):
+    """Ψάχνει την αναφορά στον φάκελο εγκατάστασης και στον φάκελο δεδομένων."""
+    install = Path(terminal_path).parent
+    data = find_data_dir(terminal_path)
+    folders = [install]
+    if data:
+        folders += [data, data / "Tester"]
+    best = None
+    for f in folders:
+        if not f.is_dir():
+            continue
+        for p in f.glob(f"{report_name}*"):
+            if p.suffix.lower() in (".htm", ".html") and p.stat().st_mtime >= since - 5:
+                if best is None or p.stat().st_mtime > best.stat().st_mtime:
+                    best = p
+    return best
+
+
+def tester_log_tail(terminal_path, lines=12):
+    data = find_data_dir(terminal_path)
+    if not data:
+        return ""
+    logs = sorted((data / "Tester" / "logs").glob("*.log"), key=lambda p: p.stat().st_mtime) \
+        if (data / "Tester" / "logs").is_dir() else []
+    if not logs:
+        return ""
+    try:
+        return "\n".join(read_text_any(logs[-1]).splitlines()[-lines:])
+    except Exception:
+        return ""
+
+
+def run_tester(terminal_path, ini_path, cancel=lambda: False, start_grace=180, timeout=4 * 3600, log=print):
+    """Ξεκινά το MT5 με το αρχείο ρυθμίσεων και περιμένει.
+    Επιστρέφει: finished, not_started, timeout ή cancelled."""
+    proc = subprocess.Popen([str(terminal_path), f"/config:{ini_path}"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
+    t0 = time.time()
+    agent_seen = False
+    last_check = 0.0
+
+    def stop():
+        try:
+            proc.terminate()
+            proc.wait(timeout=20)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+    while True:
+        if cancel():
+            stop()
+            return "cancelled"
+        if proc.poll() is not None:
+            return "finished"
+        elapsed = time.time() - t0
+        if not agent_seen and time.time() - last_check > 5:
+            last_check = time.time()
+            running = process_running("metatester64.exe")
+            if running is True:
+                agent_seen = True
+            elif running is False and elapsed > start_grace:
+                stop()
+                return "not_started"
+        if elapsed > timeout:
+            stop()
+            return "timeout"
+        time.sleep(1)

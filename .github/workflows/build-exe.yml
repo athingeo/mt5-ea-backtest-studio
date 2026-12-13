@@ -1,0 +1,33 @@
+name: Build Windows program
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install packages
+        run: pip install -r requirements.txt pyinstaller
+      - name: Build program
+        run: pyinstaller --noconfirm --clean --windowed --name "MT5 EA Backtest Studio" run.py
+      - name: Zip program
+        shell: pwsh
+        run: Compress-Archive -Path "dist/MT5 EA Backtest Studio" -DestinationPath MT5_EA_Backtest_Studio_Windows.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MT5_EA_Backtest_Studio_Windows
+          path: MT5_EA_Backtest_Studio_Windows.zip
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Build ${{ github.run_number }}
+          files: MT5_EA_Backtest_Studio_Windows.zip
