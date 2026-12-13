@@ -42,6 +42,8 @@ def run_job(job, cancel=lambda: False, log=print):
 
     styles = list(range(len(mt5.EA_STYLES)))
     first = job.get("ea_style", 0)
+    new_log = ""
+    log_state = None
     order = styles[first:] + styles[:first]
     t0 = time.time()
     report = None
@@ -56,6 +58,7 @@ def run_job(job, cancel=lambda: False, log=print):
         result["ini_path"] = str(ini_path)
         log(f"Εκκίνηση MT5 tester (τρόπος διαδρομής EA {idx + 1} από {len(order)})...")
         started = time.time()
+        log_state = mt5.tester_log_state(terminal)
         outcome = mt5.run_tester(terminal, ini_path, cancel=cancel, log=log)
         if outcome == "cancelled":
             result["status"] = "Ακυρώθηκε"
@@ -64,16 +67,31 @@ def run_job(job, cancel=lambda: False, log=print):
         if report:
             result["ea_style"] = idx
             break
+        new_log = mt5.tester_log_since(terminal, log_state)
+        diag = mt5.diagnose_log(new_log)
+        if diag == "symbol":
+            if mt5.ea_loaded(new_log):
+                result["ea_style"] = idx
+            known = [n for n in mt5.list_symbols(terminal) if "XAU" in n.upper() or "GOLD" in n.upper()][:8]
+            result["status"] = "Λάθος σύμβολο"
+            result["log"] = (f"Το MT5 δεν βρίσκει το σύμβολο «{s['symbol']}» στον broker αυτού του λογαριασμού. "
+                             "Το EA φορτώθηκε σωστά. Γράψε το ακριβές όνομα όπως φαίνεται στο Market Watch του MT5 "
+                             "(Ctrl+M, δεξί κλικ, Symbols). Ο χρυσός έχει συχνά άλλο όνομα, π.χ. GOLD ή XAUUSD με κατάληξη."
+                             + (f"\nΜε ιστορικό σε αυτό το MT5: {', '.join(known)}" if known else ""))
+            return result
         if outcome == "timeout":
             break
-        log("Δεν βγήκε αναφορά. Δοκιμάζω άλλη μορφή διαδρομής EA.")
+        if diag == "ea_not_found" or not new_log.strip():
+            log("Δεν βγήκε αναφορά. Δοκιμάζω άλλη μορφή διαδρομής EA.")
+            continue
+        break
 
     if not report:
         result["status"] = "Δεν ξεκίνησε" if outcome == "not_started" else "Χωρίς αναφορά"
-        tail = mt5.tester_log_tail(terminal)
-        result["log"] = ("Το MT5 δεν παρήγαγε αναφορά. Έλεγξε ότι: το σύμβολο υπάρχει με ακριβώς αυτό το όνομα στον broker, "
-                         "υπάρχει ιστορικό για την περίοδο, και ο λογαριασμός είναι συνδεδεμένος στο MT5.\n"
-                         + (f"Τελευταίες γραμμές του tester log:\n{tail}" if tail else ""))
+        tail = mt5.clean_log(new_log) if new_log.strip() else mt5.tester_log_tail(terminal)
+        result["log"] = ("Το MT5 δεν παρήγαγε αναφορά. Έλεγξε ότι υπάρχει ιστορικό για την περίοδο "
+                         "και ότι ο λογαριασμός είναι συνδεδεμένος στο MT5.\n"
+                         + (f"Μηνύματα του tester log:\n{tail}" if tail else ""))
         return result
 
     kept = job_dir / ("report" + report.suffix)

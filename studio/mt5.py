@@ -216,6 +216,86 @@ def tester_log_tail(terminal_path, lines=12):
         return ""
 
 
+def _tester_logs(terminal_path):
+    data = find_data_dir(terminal_path)
+    d = data / "Tester" / "logs" if data else None
+    if not d or not d.is_dir():
+        return []
+    return sorted(d.glob("*.log"), key=lambda p: p.stat().st_mtime)
+
+
+def tester_log_state(terminal_path):
+    """Θέση του τέλους του tester log πριν ξεκινήσει ένα τεστ."""
+    logs = _tester_logs(terminal_path)
+    if not logs:
+        return None
+    return (str(logs[-1]), logs[-1].stat().st_size)
+
+
+def tester_log_since(terminal_path, state):
+    """Μόνο το κείμενο που προστέθηκε στο tester log μετά από το state."""
+    logs = _tester_logs(terminal_path)
+    if not logs:
+        return ""
+    newest = logs[-1]
+    start = state[1] if state and Path(state[0]) == newest else 0
+    try:
+        raw = newest.read_bytes()[start:]
+    except Exception:
+        return ""
+    if raw[:2] == b"\xff\xfe":
+        return raw.decode("utf-16", errors="ignore")
+    if start % 2:
+        raw = raw[1:]
+    if b"\x00" in raw[:200]:
+        return raw.decode("utf-16-le", errors="ignore")
+    return raw.decode("utf-8", errors="ignore")
+
+
+def diagnose_log(text):
+    """Επιστρέφει symbol, ea_not_found ή None από το κείμενο του tester log."""
+    t = text.lower()
+    if "cannot select symbol" in t or ("symbol" in t and "not exist" in t):
+        return "symbol"
+    if "not found" in t and ".ex5" in t:
+        return "ea_not_found"
+    return None
+
+
+def ea_loaded(text):
+    t = text.lower()
+    return ".ex5" in t and "x64" in t and "not found" not in t
+
+
+def clean_log(text, lines=12):
+    """Κρατά μόνο την ώρα και το μήνυμα κάθε γραμμής του log."""
+    out = []
+    for line in text.splitlines():
+        parts = line.split("\t")
+        out.append(" ".join(p.strip() for p in parts[2:]) if len(parts) >= 4 else line.strip())
+    return "\n".join(l for l in out if l)[-1500:] if lines else ""
+
+
+def list_symbols(terminal_path):
+    """Ονόματα συμβόλων που έχει ιστορικό αυτό το MT5 (φάκελοι bases\\<server>\\history). Καλύτερη προσπάθεια."""
+    data = find_data_dir(terminal_path)
+    names = set()
+    if not data:
+        return []
+    for bases_name in ("bases", "Bases"):
+        bases = data / bases_name
+        if not bases.is_dir():
+            continue
+        for server in bases.iterdir():
+            if not server.is_dir():
+                continue
+            for sub_name in ("history", "History", "ticks", "Ticks"):
+                d = server / sub_name
+                if d.is_dir():
+                    names.update(p.name for p in d.iterdir() if p.is_dir())
+    return sorted(names, key=lambda n: (0 if ("XAU" in n.upper() or "GOLD" in n.upper()) else 1, n.lower()))
+
+
 def run_tester(terminal_path, ini_path, cancel=lambda: False, start_grace=180, timeout=4 * 3600, log=print):
     """Ξεκινά το MT5 με το αρχείο ρυθμίσεων και περιμένει.
     Επιστρέφει: finished, not_started, timeout ή cancelled."""

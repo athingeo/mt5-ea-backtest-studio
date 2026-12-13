@@ -18,7 +18,7 @@ from .analysis import render_markdown
 from .changelog import CHANGES
 from .config import DEFAULT_RULES, load_config, save_config
 from .database import add_run, get_run, init_db, list_runs, update_run
-from .mt5 import find_data_dir, validate_terminal
+from .mt5 import find_data_dir, list_symbols, validate_terminal
 from .runner import analyze_existing, run_job
 
 TIMEFRAMES = ["M1", "M2", "M3", "M4", "M5", "M6", "M10", "M12", "M15", "M20", "M30",
@@ -119,7 +119,9 @@ class MainWindow(QMainWindow):
         group = QGroupBox("Ρυθμίσεις (ίδιες για όλα τα EA της ουράς)")
         form = QFormLayout(group)
         self.terminal_combo = QComboBox()
-        self.symbol = QLineEdit(s["symbol"])
+        self.symbol = QComboBox()
+        self.symbol.setEditable(True)
+        self.symbol.setEditText(s["symbol"])
         self.tf = QComboBox()
         self.tf.addItems(TIMEFRAMES)
         self.tf.setCurrentText(s["timeframe"])
@@ -151,8 +153,9 @@ class MainWindow(QMainWindow):
             self.model.addItem(label, code)
         idx = self.model.findData(str(s["model"]))
         self.model.setCurrentIndex(max(idx, 0))
+        self.terminal_combo.currentIndexChanged.connect(lambda _i: self.refresh_symbols())
         form.addRow("MT5 terminal", self.terminal_combo)
-        form.addRow("Σύμβολο (ακριβές όνομα του broker)", self.symbol)
+        form.addRow("Σύμβολο (ακριβές όνομα στο Market Watch του MT5)", self.symbol)
         form.addRow("Timeframe", self.tf)
         form.addRow("Περίοδος τεστ", date_wrap)
         form.addRow("Αρχικό κεφάλαιο", self.deposit)
@@ -226,7 +229,7 @@ class MainWindow(QMainWindow):
 
     def _settings(self):
         return {
-            "symbol": self.symbol.text().strip(),
+            "symbol": self.symbol.currentText().strip(),
             "timeframe": self.tf.currentText(),
             "date_from": self.date_from.date().toString("yyyy-MM-dd"),
             "date_to": self.date_to.date().toString("yyyy-MM-dd"),
@@ -514,6 +517,17 @@ class MainWindow(QMainWindow):
         i = self.terminal_combo.findData(self.cfg.get("selected_terminal", ""))
         if i >= 0:
             self.terminal_combo.setCurrentIndex(i)
+        self.refresh_symbols()
+
+    def refresh_symbols(self):
+        if not hasattr(self, "symbol"):
+            return
+        current = self.symbol.currentText()
+        path = self.terminal_combo.currentData()
+        names = list_symbols(path) if path and validate_terminal(path) else []
+        self.symbol.clear()
+        self.symbol.addItems(names)
+        self.symbol.setEditText(current)
 
     # ---------- Καρτέλα: Κανόνες ----------
     def _build_rules_tab(self):
