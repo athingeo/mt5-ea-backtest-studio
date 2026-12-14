@@ -154,7 +154,7 @@ def copy_set_file(set_path, terminal_path):
 
 
 def make_tester_ini(expert_value, symbol, timeframe, date_from, date_to,
-                    deposit, currency, leverage, model, report_name, set_name=None):
+                    deposit, currency, leverage, model, report_name, set_name=None, keep_open=False):
     lines = [
         "[Tester]",
         f"Expert={expert_value}",
@@ -178,7 +178,7 @@ def make_tester_ini(expert_value, symbol, timeframe, date_from, date_to,
         "UseCloud=0",
         f"Report={report_name}",
         "ReplaceReport=1",
-        "ShutdownTerminal=1",
+        f"ShutdownTerminal={0 if keep_open else 1}",
         "",
     ]
     return "\n".join(lines)
@@ -296,14 +296,22 @@ def list_symbols(terminal_path):
     return sorted(names, key=lambda n: (0 if ("XAU" in n.upper() or "GOLD" in n.upper()) else 1, n.lower()))
 
 
-def run_tester(terminal_path, ini_path, cancel=lambda: False, start_grace=180, timeout=4 * 3600, log=print):
+def run_tester(terminal_path, ini_path, cancel=lambda: False, start_grace=180, timeout=4 * 3600, log=print,
+               report_ready=None, holder=None):
     """Ξεκινά το MT5 με το αρχείο ρυθμίσεων και περιμένει.
-    Επιστρέφει: finished, not_started, timeout ή cancelled."""
+    Επιστρέφει: finished, not_started, timeout ή cancelled.
+    Με report_ready (λειτουργία «άφησε το MT5 ανοιχτό») το MT5 δεν κλείνει μόνο του.
+    Τότε το τεστ θεωρείται τελειωμένο όταν εμφανιστεί η αναφορά και το MT5 μένει ανοιχτό.
+    Το holder (λίστα) παίρνει τη διεργασία του MT5 ώστε να περιμένουμε μέχρι να το κλείσει ο χρήστης."""
     proc = subprocess.Popen([str(terminal_path), f"/config:{ini_path}"],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
+    if holder is not None:
+        holder.append(proc)
     t0 = time.time()
     agent_seen = False
     last_check = 0.0
+    seen_size = None
+    seen_since = 0.0
 
     def stop():
         try:
@@ -321,6 +329,19 @@ def run_tester(terminal_path, ini_path, cancel=lambda: False, start_grace=180, t
             return "cancelled"
         if proc.poll() is not None:
             return "finished"
+        if report_ready is not None:
+            rp = report_ready()
+            if rp:
+                try:
+                    size = Path(rp).stat().st_size
+                except OSError:
+                    size = None
+                if size and size == seen_size:
+                    if time.time() - seen_since >= 3:
+                        return "finished"
+                else:
+                    seen_size = size
+                    seen_since = time.time()
         elapsed = time.time() - t0
         if not agent_seen and time.time() - last_check > 5:
             last_check = time.time()
@@ -334,3 +355,12 @@ def run_tester(terminal_path, ini_path, cancel=lambda: False, start_grace=180, t
             stop()
             return "timeout"
         time.sleep(1)
+
+
+def wait_until_closed(proc, cancel=lambda: False, poll=1.0):
+    """Περιμένει να κλείσει ο χρήστης το MT5. Επιστρέφει True αν έκλεισε, False αν ακυρώθηκε η αναμονή."""
+    while proc.poll() is None:
+        if cancel():
+            return False
+        time.sleep(poll)
+    return True

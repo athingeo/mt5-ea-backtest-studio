@@ -40,6 +40,8 @@ def run_job(job, cancel=lambda: False, log=print):
         result["log"] = str(e)
         return result
 
+    keep_open = bool(s.get("keep_open"))
+    holder = []
     styles = list(range(len(mt5.EA_STYLES)))
     first = job.get("ea_style", 0)
     new_log = ""
@@ -52,14 +54,16 @@ def run_job(job, cancel=lambda: False, log=print):
         expert_value = mt5.EA_STYLES[idx].format(rel=rel)
         ini_text = mt5.make_tester_ini(expert_value, s["symbol"], s["timeframe"], s["date_from"], s["date_to"],
                                        f"{float(s['deposit']):.2f}", s["currency"], s["leverage"], s["model"],
-                                       tag, set_name)
+                                       tag, set_name, keep_open=keep_open)
         ini_path = job_dir / f"tester_{idx}.ini"
         ini_path.write_text(ini_text, encoding="utf-8")
         result["ini_path"] = str(ini_path)
         log(f"Εκκίνηση MT5 tester (τρόπος διαδρομής EA {idx + 1} από {len(order)})...")
         started = time.time()
         log_state = mt5.tester_log_state(terminal)
-        outcome = mt5.run_tester(terminal, ini_path, cancel=cancel, log=log)
+        ready = (lambda st=started: mt5.find_report(terminal, tag, st)) if keep_open else None
+        outcome = mt5.run_tester(terminal, ini_path, cancel=cancel, log=log,
+                                 report_ready=ready, holder=holder if keep_open else None)
         if outcome == "cancelled":
             result["status"] = "Ακυρώθηκε"
             return result
@@ -94,6 +98,8 @@ def run_job(job, cancel=lambda: False, log=print):
                          + (f"Μηνύματα του tester log:\n{tail}" if tail else ""))
         return result
 
+    if keep_open and holder:
+        result["proc"] = holder[-1]
     kept = job_dir / ("report" + report.suffix)
     shutil.copy2(report, kept)
     result["report_path"] = str(kept)

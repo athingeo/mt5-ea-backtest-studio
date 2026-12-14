@@ -19,6 +19,7 @@ from .analysis import render_extra, render_markdown
 from .changelog import CHANGES
 from .config import DEFAULT_RULES, JOBS_DIR, load_config, save_config
 from .database import add_run, delete_run, get_run, init_db, list_runs, update_run
+from . import mt5
 from .mt5 import find_data_dir, list_symbols, validate_terminal
 from .runner import analyze_existing, run_job
 
@@ -60,8 +61,15 @@ class QueueWorker(QThread):
             except Exception as e:
                 result = {"status": "Σφάλμα", "log": str(e), "report_path": "", "metrics": None,
                           "verdict": "", "ea_style": job.get("ea_style", 0), "ini_path": ""}
+            proc = result.pop("proc", None)
             self.status.emit(row, f"{label}: " + result["status"] + (f" · {result['verdict']}" if result.get("verdict") else ""))
             self.job_finished.emit(row, run_id, result)
+            if proc is not None:
+                self.status.emit(row, f"{label}: " + result["status"] + " · MT5 ανοιχτό, εξήγαγε το γράφημα και κλείσε το MT5")
+                self.message.emit("Το MT5 μένει ανοιχτό. Εξήγαγε το γράφημα (δεξί κλικ στην καρτέλα Γράφημα, "
+                                  "μετά εξαγωγή σε CSV) και κλείσε το MT5. Η ουρά συνεχίζει μόλις το κλείσεις.")
+                mt5.wait_until_closed(proc, cancel=lambda: self._cancel)
+                self.status.emit(row, f"{label}: " + result["status"] + (f" · {result['verdict']}" if result.get("verdict") else ""))
         self.all_done.emit()
 
 
@@ -167,6 +175,11 @@ class MainWindow(QMainWindow):
         self.split_years.setToolTip("Κάθε EA τρέχει μία φορά για όλη την περίοδο και μία φορά για κάθε έτος μέσα σε αυτήν. "
                                     "Δείχνει αν το EA δουλεύει σε κάθε χρονιά και όχι μόνο συνολικά.")
         form.addRow("", self.split_years)
+        self.keep_open = QCheckBox("Άφησε το MT5 ανοιχτό μετά το τεστ, για να εξάγω το γράφημα equity (.csv)")
+        self.keep_open.setToolTip("Το MT5 δεν κλείνει μόνο του. Όταν τελειώσει το τεστ, ανοίγεις την καρτέλα Γράφημα, "
+                                  "κάνεις δεξί κλικ και εξάγεις σε CSV. Μετά κλείνεις το MT5 και η ουρά συνεχίζει. "
+                                  "Με πολλά τεστ στην ουρά, η εφαρμογή περιμένει εσένα μετά από κάθε τεστ.")
+        form.addRow("", self.keep_open)
         layout.addWidget(group)
 
         top = QHBoxLayout()
@@ -242,6 +255,7 @@ class MainWindow(QMainWindow):
             "currency": self.currency.currentText(),
             "leverage": self.leverage.currentText(),
             "model": self.model.currentData(),
+            "keep_open": self.keep_open.isChecked(),
         }
 
     def _periods(self, s):
