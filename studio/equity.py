@@ -90,7 +90,11 @@ def parse_equity_csv(path):
 
 def analyze_equity(points, rules, start=None):
     """Μετράει από το equity: (1) τη χειρότερη πτώση μέσα στη μέρα από το υψηλό της ημέρας,
-    (2) τη χειρότερη πτώση από την κορυφή όλου του τεστ, (3) πόσο κάτω από το αρχικό κεφάλαιο έφτασε."""
+    (2) τη χειρότερη πτώση από την κορυφή όλου του τεστ, (3) πόσο κάτω από το αρχικό κεφάλαιο έφτασε.
+
+    Μέρα που ξεπερνά το όριο θεωρείται ΣΙΓΟΥΡΗ όταν το υψηλό και η χαμηλή τιμή έγιναν την ίδια ημερομηνία.
+    Αν το υψηλό ήρθε από την προηγούμενη μέρα (π.χ. Παρασκευή και μετά Δευτέρα), το αρχείο δεν δείχνει το equity
+    στη στιγμή της αλλαγής ημέρας, άρα η μέρα θεωρείται ΑΒΕΒΑΙΗ."""
     start = start or points[0][1] or rules["start_balance"]
     daily_limit = start * rules["daily_dd_pct"] / 100
 
@@ -100,23 +104,19 @@ def analyze_equity(points, rules, start=None):
     min_eq = points[0][2]
 
     cur_day = None
-    day_high = points[0][2]
-    worst_drop = 0.0
-    worst_day = None
-    drops = {}
-    prev_eq = points[0][2]
+    day_high, day_high_t = points[0][2], points[0][0]
+    prev_eq, prev_t = points[0][2], points[0][0]
+    days = {}      # ημερομηνία -> (πτώση, υψηλό, χαμηλό, ώρα υψηλού, ώρα χαμηλού)
     for t, b, e in points:
         d = t.date()
         if d != cur_day:
             cur_day = d
-            day_high = prev_eq          # το equity στην αρχή της ημέρας είναι το τελευταίο γνωστό
+            day_high, day_high_t = prev_eq, prev_t     # το τελευταίο γνωστό equity πριν τη νέα μέρα
         if e > day_high:
-            day_high = e
+            day_high, day_high_t = e, t
         drop = day_high - e
-        if drop > drops.get(d, 0.0):
-            drops[d] = drop
-        if drop > worst_drop:
-            worst_drop, worst_day = drop, d
+        if d not in days or drop > days[d][0]:
+            days[d] = (drop, day_high, e, day_high_t, t)
         if e > peak:
             peak = e
         dd = peak - e
@@ -124,21 +124,36 @@ def analyze_equity(points, rules, start=None):
             max_dd, max_dd_day = dd, d
         if e < min_eq:
             min_eq = e
-        prev_eq = e
+        prev_eq, prev_t = e, t
 
-    days = len({p[0].date() for p in points})
+    over = []
+    for d, (drop, hi, lo, th, tl) in days.items():
+        if drop >= daily_limit:
+            over.append({"date": str(d), "drop": round(drop, 2), "pct": round(drop / start * 100, 2),
+                         "high": round(hi, 2), "low": round(lo, 2),
+                         "high_time": th.strftime("%Y-%m-%d %H:%M"), "low_time": tl.strftime("%Y-%m-%d %H:%M"),
+                         "certain": th.date() == tl.date()})
+    over.sort(key=lambda x: -x["drop"])
+    worst_day = max(days, key=lambda k: days[k][0])
+    worst = days[worst_day]
+    ndays = len(days)
     return {
         "points": len(points),
-        "days": days,
-        "points_per_day": round(len(points) / days, 1) if days else 0,
+        "days": ndays,
+        "points_per_day": round(len(points) / ndays, 1) if ndays else 0,
         "first": points[0][0].strftime("%Y-%m-%d"),
         "last": points[-1][0].strftime("%Y-%m-%d"),
+        "start_balance": round(points[0][1], 2),
+        "end_balance": round(points[-1][1], 2),
         "start_equity": round(points[0][2], 2),
-        "worst_intraday_drop": round(worst_drop, 2),
-        "worst_intraday_drop_pct": round(worst_drop / start * 100, 2),
-        "worst_intraday_day": str(worst_day) if worst_day else "",
-        "days_over_daily_limit": sum(1 for v in drops.values() if v >= daily_limit),
-        "days_over_70pct": sum(1 for v in drops.values() if v >= 0.7 * daily_limit),
+        "worst_intraday_drop": round(worst[0], 2),
+        "worst_intraday_drop_pct": round(worst[0] / start * 100, 2),
+        "worst_intraday_day": str(worst_day),
+        "over_days": over[:8],
+        "days_over_daily_limit": len(over),
+        "days_over_certain": sum(1 for x in over if x["certain"]),
+        "days_over_uncertain": sum(1 for x in over if not x["certain"]),
+        "days_over_70pct": sum(1 for v in days.values() if v[0] >= 0.7 * daily_limit),
         "peak_drawdown": round(max_dd, 2),
         "peak_drawdown_pct": round(max_dd / start * 100, 2),
         "peak_drawdown_day": str(max_dd_day) if max_dd_day else "",

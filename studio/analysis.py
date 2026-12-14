@@ -188,6 +188,27 @@ def analyze(parsed, rules, equity_path=None):
     return m
 
 
+def _equity_coverage(m, eqm):
+    """Κείμενο προειδοποίησης όταν το αρχείο equity δεν καλύπτει όλη την περίοδο της αναφοράς ή δεν ταιριάζει με αυτήν."""
+    from datetime import date
+    try:
+        f_rep, l_rep = date.fromisoformat(m["first_trade"]), date.fromisoformat(m["last_trade"])
+        f_eq, l_eq = date.fromisoformat(eqm["first"]), date.fromisoformat(eqm["last"])
+    except Exception:
+        return ""
+    notes = []
+    if (f_eq - f_rep).days > 14 or (l_rep - l_eq).days > 14:
+        notes.append(f" ΠΡΟΣΟΧΗ: το αρχείο equity καλύπτει μόνο {eqm['first']} έως {eqm['last']}, ενώ η αναφορά καλύπτει "
+                     f"{m['first_trade']} έως {m['last_trade']}. Το ημερήσιο όριο ελέγχθηκε μόνο για αυτό το διάστημα. "
+                     "Αν το αρχείο είναι από άλλο τεστ (άλλη περίοδο ή άλλη έκδοση του EA), τα αποτελέσματα μπορεί να διαφέρουν.")
+    else:
+        expected = m["start_balance"] + m["net_profit"]
+        if abs(eqm["end_balance"] - expected) > 0.02 * m["start_balance"]:
+            notes.append(f" ΠΡΟΣΟΧΗ: το τελικό balance του αρχείου equity ({eqm['end_balance']:.2f}) διαφέρει από της αναφοράς "
+                         f"({expected:.2f}). Το αρχείο μάλλον δεν είναι από το ίδιο τεστ.")
+    return "".join(notes)
+
+
 def evaluate(m, rules):
     checks = []
 
@@ -220,15 +241,27 @@ def evaluate(m, rules):
             f"από κλεισμένες συναλλαγές. Το όριο είναι {daily_limit:.2f} ({rules['daily_dd_pct']}%).")
     elif eqm and "error" not in eqm:
         drop, dpct = eqm["worst_intraday_drop"], eqm["worst_intraday_drop_pct"]
-        base = (f"Από το γράφημα equity ({eqm['points']} σημεία, {eqm['days']} ημέρες) η χειρότερη πτώση μέσα σε μία μέρα από το "
-                f"υψηλό της ημέρας ήταν {drop:.2f} ({dpct:.2f}% του κεφαλαίου) στις {eqm['worst_intraday_day']}. "
-                f"Το όριο είναι {daily_limit:.2f} ({rules['daily_dd_pct']}%).")
+        base = (f"Από το γράφημα equity ({eqm['points']} σημεία, {eqm['days']} ημέρες, από {eqm['first']} έως {eqm['last']}) "
+                f"η χειρότερη πτώση μέσα σε μία μέρα από το υψηλό της ημέρας ήταν {drop:.2f} ({dpct:.2f}% του κεφαλαίου) "
+                f"στις {eqm['worst_intraday_day']}. Το όριο είναι {daily_limit:.2f} ({rules['daily_dd_pct']}%).")
         tail = (" Το αρχείο έχει σημεία μόνο όταν αλλάζει κάτι, άρα η πραγματική πτώση μπορεί να είναι λίγο μεγαλύτερη. "
                 "Η μέρα μετρήθηκε με την ώρα του tester, που μπορεί να διαφέρει από την ώρα της NLF.")
-        if eqm["days_over_daily_limit"] > 0:
-            add("Ημερήσιο όριο ζημιάς", "FAIL", base + f" {eqm['days_over_daily_limit']} μέρες ξεπέρασαν το όριο." + tail)
-        elif drop >= 0.7 * daily_limit:
-            add("Ημερήσιο όριο ζημιάς", "WARN", base + " Είναι πάνω από το 70% του ορίου." + tail)
+        cov = _equity_coverage(m, eqm)
+        listing = "".join(
+            f" {x['date']}: υψηλό {x['high']:.2f} στις {x['high_time'][11:]} ({x['high_time'][:10]}), "
+            f"χαμηλό {x['low']:.2f} στις {x['low_time'][11:]} ({x['low_time'][:10]}), πτώση {x['drop']:.2f} ({x['pct']}%)"
+            f"{'' if x['certain'] else ' [ΑΒΕΒΑΙΗ: το υψηλό είναι από άλλη μέρα]'}."
+            for x in eqm["over_days"][:4])
+        if eqm["days_over_certain"] > 0:
+            add("Ημερήσιο όριο ζημιάς", "FAIL",
+                base + f" {eqm['days_over_certain']} μέρες ξεπέρασαν σίγουρα το όριο, {eqm['days_over_uncertain']} ίσως.{listing}" + cov + tail)
+        elif eqm["days_over_uncertain"] > 0:
+            add("Ημερήσιο όριο ζημιάς", "WARN",
+                base + f" {eqm['days_over_uncertain']} μέρες φαίνεται να ξεπερνούν το όριο, αλλά το υψηλό ανήκει σε προηγούμενη μέρα "
+                       f"(π.χ. θέση ανοιχτή σε Σαββατοκύριακο), οπότε δεν είναι βέβαιο.{listing}" + cov + tail)
+        elif drop >= 0.7 * daily_limit or cov:
+            add("Ημερήσιο όριο ζημιάς", "WARN",
+                base + (" Είναι πάνω από το 70% του ορίου." if drop >= 0.7 * daily_limit else "") + cov + tail)
         else:
             add("Ημερήσιο όριο ζημιάς", "PASS", base + tail)
     elif eq_dd is not None and eq_dd <= daily_limit:
