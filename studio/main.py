@@ -56,6 +56,44 @@ def _check_icon():
         return ""
 
 
+def style_table(table, row_height=32):
+    """Κοινή εμφάνιση πινάκων: ζεβρέ γραμμές, καθαρή επιλογή, χωρίς αριθμούς γραμμών."""
+    table.setAlternatingRowColors(True)
+    table.setShowGrid(False)
+    table.setWordWrap(False)
+    table.setTextElideMode(Qt.ElideRight)
+    table.verticalHeader().setVisible(False)
+    table.verticalHeader().setDefaultSectionSize(row_height)
+    table.horizontalHeader().setHighlightSections(False)
+    table.horizontalHeader().setMinimumSectionSize(50)
+    table.setFocusPolicy(Qt.StrongFocus)
+
+
+def fit_columns(table, stretch_col=None, max_width=380, pad=34):
+    """Βάζει σε κάθε στήλη το πλάτος του μεγαλύτερου κειμένου (κεφαλίδα ή κελιά), ώστε να μη κόβεται με «...».
+    Η στήλη stretch_col παίρνει τον υπόλοιπο χώρο. Ο χρήστης μπορεί να αλλάξει τα πλάτη με το ποντίκι."""
+    from PySide6.QtGui import QFont, QFontMetrics
+    table.ensurePolished()
+    hdr = table.horizontalHeader()
+    hdr.ensurePolished()
+    hf = QFont(hdr.font()); hf.setBold(True)
+    hm, bm = QFontMetrics(hf), QFontMetrics(table.font())
+    n = table.columnCount()
+    for c in range(n):
+        w = hm.horizontalAdvance(table.horizontalHeaderItem(c).text() if table.horizontalHeaderItem(c) else "") + pad
+        for r in range(table.rowCount()):
+            it = table.item(r, c)
+            if it:
+                w = max(w, bm.horizontalAdvance(it.text()) + pad)
+                if bm.horizontalAdvance(it.text()) + pad > max_width and not it.toolTip():
+                    it.setToolTip(it.text())
+        hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.Interactive)
+        table.setColumnWidth(c, int(min(w, max_width)))
+    if stretch_col is not None:
+        hdr.setSectionResizeMode(stretch_col, QHeaderView.ResizeMode.Stretch)
+    hdr.setStretchLastSection(stretch_col is None or stretch_col == n - 1)
+
+
 class QueueWorker(QThread):
     status = Signal(int, str)
     message = Signal(str)
@@ -116,6 +154,13 @@ class MainWindow(QMainWindow):
             QHeaderView::section { background:#203246; padding:7px; border:0; }
             QTabBar::tab { background:#1b2a3a; padding:10px 18px; margin-right:3px; }
             QTabBar::tab:selected { background:#236c68; }
+            QTableWidget { gridline-color:#22344a; alternate-background-color:#142130;
+                selection-background-color:#2a8f86; selection-color:#ffffff; outline:0; }
+            QTableWidget::item { padding:4px 10px; border:0; }
+            QTableWidget::item:hover { background:#1c3044; }
+            QTableWidget::item:selected { background:#2a8f86; color:#ffffff; }
+            QTableWidget::item:selected:!active { background:#25736d; color:#ffffff; }
+            QHeaderView::section { border-right:1px solid #2b3b4d; font-weight:700; }
             QCheckBox { spacing:10px; }
             QCheckBox::indicator { width:18px; height:18px; border:2px solid #9fb3c8; border-radius:4px; background:#e7edf5; }
             QCheckBox::indicator:hover { border-color:#79d3c3; }
@@ -225,8 +270,15 @@ class MainWindow(QMainWindow):
 
         self.queue = QTableWidget(0, 3)
         self.queue.setHorizontalHeaderLabels(["EA", "Αρχείο .set (προαιρετικό)", "Κατάσταση"])
-        self.queue.horizontalHeader().setStretchLastSection(True)
-        self.queue.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        style_table(self.queue)
+        self.queue.setTextElideMode(Qt.ElideMiddle)
+        qh = self.queue.horizontalHeader()
+        qh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        qh.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+        qh.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+        self.queue.setColumnWidth(1, 230)
+        self.queue.setColumnWidth(2, 380)
+        qh.setStretchLastSection(False)
         self.queue.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.queue.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         layout.addWidget(self.queue)
@@ -412,7 +464,7 @@ class MainWindow(QMainWindow):
         self.results = QTableWidget(0, 11)
         self.results.setHorizontalHeaderLabels(["ID", "Ημερομηνία", "EA", "Σύμβολο", "Περίοδος", "Απόφαση", "Καθαρό κέρδος",
                                                 "Profit factor", "Συναλλαγές", "Max DD balance", "Κατάσταση"])
-        self.results.horizontalHeader().setStretchLastSection(True)
+        style_table(self.results)
         self.results.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.results.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.results.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
@@ -446,8 +498,11 @@ class MainWindow(QMainWindow):
                 item = QTableWidgetItem("" if v is None else str(v))
                 if c == 5 and v in VERDICT_COLORS:
                     item.setForeground(QColor(VERDICT_COLORS[v]))
+                    f = item.font(); f.setBold(True); item.setFont(f)
+                if c in (0, 6, 7, 8, 9):
+                    item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
                 self.results.setItem(r, c, item)
-        self.results.resizeColumnsToContents()
+        fit_columns(self.results, stretch_col=10)
 
     def _selected_run(self):
         r = self.results.currentRow()
@@ -619,7 +674,7 @@ class MainWindow(QMainWindow):
         layout.addLayout(top)
         self.terminal_table = QTableWidget(0, 4)
         self.terminal_table.setHorizontalHeaderLabels(["Όνομα", "terminal64.exe", "Φάκελος δεδομένων", "Κατάσταση"])
-        self.terminal_table.horizontalHeader().setStretchLastSection(True)
+        style_table(self.terminal_table)
         self.terminal_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.terminal_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         layout.addWidget(self.terminal_table)
@@ -671,6 +726,7 @@ class MainWindow(QMainWindow):
             status = "Έτοιμο" if ok and data else ("Δεν βρέθηκε φάκελος δεδομένων" if ok else "Λείπει το αρχείο")
             for c, v in enumerate([t["name"], t["path"], str(data or ""), status]):
                 self.terminal_table.setItem(r, c, QTableWidgetItem(v))
+        fit_columns(self.terminal_table, stretch_col=3, max_width=480)
         i = self.terminal_combo.findData(self.cfg.get("selected_terminal", ""))
         if i >= 0:
             self.terminal_combo.setCurrentIndex(i)
