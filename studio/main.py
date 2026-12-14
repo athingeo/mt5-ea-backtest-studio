@@ -34,6 +34,28 @@ VERDICT_COLORS = {"Απόρριψη": "#eb5757", "Διόρθωση": "#f2994a",
                   "Υποψήφιο με επιφυλάξεις": "#f2c94c", "Υποψήφιο": "#6fcf97"}
 
 
+def _check_icon():
+    """Φτιάχνει μια μικρή εικόνα ✓ (σκούρο τικ) για τα τσεκ, ώστε να φαίνονται καθαρά."""
+    from PySide6.QtGui import QPainter, QPen, QPixmap
+    path = Path(os.environ.get("TEMP") or os.environ.get("TMPDIR") or "/tmp") / "bs_check.png"
+    try:
+        pm = QPixmap(18, 18)
+        pm.fill(Qt.transparent)
+        pt = QPainter(pm)
+        pt.setRenderHint(QPainter.Antialiasing)
+        pen = QPen(QColor("#0b2a24"), 2.6)
+        pen.setCapStyle(Qt.RoundCap)
+        pen.setJoinStyle(Qt.RoundJoin)
+        pt.setPen(pen)
+        pt.drawLine(4, 9, 8, 13)
+        pt.drawLine(8, 13, 14, 5)
+        pt.end()
+        pm.save(str(path), "PNG")
+        return str(path).replace("\\", "/")
+    except Exception:
+        return ""
+
+
 class QueueWorker(QThread):
     status = Signal(int, str)
     message = Signal(str)
@@ -94,7 +116,12 @@ class MainWindow(QMainWindow):
             QHeaderView::section { background:#203246; padding:7px; border:0; }
             QTabBar::tab { background:#1b2a3a; padding:10px 18px; margin-right:3px; }
             QTabBar::tab:selected { background:#236c68; }
-        """)
+            QCheckBox { spacing:10px; }
+            QCheckBox::indicator { width:18px; height:18px; border:2px solid #9fb3c8; border-radius:4px; background:#e7edf5; }
+            QCheckBox::indicator:hover { border-color:#79d3c3; }
+            QCheckBox::indicator:checked { background:#2fd6a8; border-color:#e7edf5; image:url(CHECK_ICON); }
+            QCheckBox::indicator:disabled { background:#55636f; border-color:#55636f; }
+        """.replace("CHECK_ICON", _check_icon()))
         central = QWidget()
         self.setCentralWidget(central)
         root = QVBoxLayout(central)
