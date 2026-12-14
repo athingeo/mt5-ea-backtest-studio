@@ -27,6 +27,7 @@ DEFAULT_RULES = {
     "min_profit_factor": 1.30,
     "min_trades": 200,
     "min_history_quality": 90,
+    "stress_contract_size": 100,   # ουγγιές ανά lot (χρυσός)
 }
 
 DEFAULT_SETTINGS = {

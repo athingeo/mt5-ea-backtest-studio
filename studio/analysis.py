@@ -7,14 +7,17 @@ import math
 import statistics
 from collections import defaultdict
 
+from .equity import analyze_equity, parse_equity_csv
+from .montecarlo import run_monte_carlo
 from .report import first_number, paren_pct, parse_duration, percent_in
+from .stress import stress_test
 
 
 def _round(x, n=2):
     return None if x is None else round(float(x), n)
 
 
-def analyze(parsed, rules):
+def analyze(parsed, rules, equity_path=None):
     trades = parsed["trades"]
     deals = parsed["deals"]
     summ = parsed["summary"]
@@ -107,6 +110,24 @@ def analyze(parsed, rules):
     swap_total = sum(d["swap"] for d in deals if d["type"] in ("buy", "sell"))
     gross_before_costs = net_profit - commission_total - swap_total
 
+    # Σειρές ηττών: πόσο κοστίζει η χειρότερη σειρά συνεχόμενων συναλλαγών (όχι μόνο ηττών).
+    losing_runs = []
+    cur = 0
+    for x in nets:
+        if x < 0:
+            cur += 1
+        else:
+            if cur:
+                losing_runs.append(cur)
+            cur = 0
+    if cur:
+        losing_runs.append(cur)
+    worst_window = {}
+    for k in (2, 5, 10):
+        if n >= k:
+            worst_window[str(k)] = round(min(sum(nets[i:i + k]) for i in range(n - k + 1)), 2)
+    streaks = {"runs_ge5": sum(1 for r in losing_runs if r >= 5), "worst_window": worst_window}
+
     buys = sum(1 for t in trades if t["type"] == "buy")
     sells = sum(1 for t in trades if t["type"] == "sell")
 
@@ -151,7 +172,18 @@ def analyze(parsed, rules):
         "first_trade": trades[0]["open"].strftime("%Y-%m-%d"),
         "last_trade": trades[-1]["close"].strftime("%Y-%m-%d"),
         "history_quality": parsed["meta"].get("history quality", ""),
+        "streaks": streaks,
     }
+    m["equity"] = None
+    if equity_path:
+        try:
+            m["equity"] = analyze_equity(parse_equity_csv(equity_path), rules, start)
+            m["equity"]["file"] = str(equity_path)
+        except Exception as e:
+            m["equity"] = {"error": str(e)}
+    m["mc"] = run_monte_carlo(trades, rules, start)
+    m["stress"] = stress_test(trades, rules, start, parsed["meta"].get("symbol", "") or (trades[0]["symbol"] if trades else ""),
+                              float(rules.get("stress_contract_size", 100)))
     m["checks"], m["verdict"] = evaluate(m, rules)
     return m
 
@@ -166,6 +198,7 @@ def evaluate(m, rules):
     daily_limit = start * rules["daily_dd_pct"] / 100
     max_limit = start * rules["max_dd_pct"] / 100
     eq_dd = m["report_equity_dd_abs"]
+    eqm = m.get("equity")
 
     # 1. Ελάχιστη διάρκεια συναλλαγής
     rmh = m.get("report_min_hold_sec")
@@ -185,6 +218,19 @@ def evaluate(m, rules):
         add("Ημερήσιο όριο ζημιάς", "FAIL",
             f"Η χειρότερη μέρα ({m['worst_day']}) έχασε {-m['worst_day_loss']:.2f} ({m['worst_day_loss_pct']:.2f}%) "
             f"από κλεισμένες συναλλαγές. Το όριο είναι {daily_limit:.2f} ({rules['daily_dd_pct']}%).")
+    elif eqm and "error" not in eqm:
+        drop, dpct = eqm["worst_intraday_drop"], eqm["worst_intraday_drop_pct"]
+        base = (f"Από το γράφημα equity ({eqm['points']} σημεία, {eqm['days']} ημέρες) η χειρότερη πτώση μέσα σε μία μέρα από το "
+                f"υψηλό της ημέρας ήταν {drop:.2f} ({dpct:.2f}% του κεφαλαίου) στις {eqm['worst_intraday_day']}. "
+                f"Το όριο είναι {daily_limit:.2f} ({rules['daily_dd_pct']}%).")
+        tail = (" Το αρχείο έχει σημεία μόνο όταν αλλάζει κάτι, άρα η πραγματική πτώση μπορεί να είναι λίγο μεγαλύτερη. "
+                "Η μέρα μετρήθηκε με την ώρα του tester, που μπορεί να διαφέρει από την ώρα της NLF.")
+        if eqm["days_over_daily_limit"] > 0:
+            add("Ημερήσιο όριο ζημιάς", "FAIL", base + f" {eqm['days_over_daily_limit']} μέρες ξεπέρασαν το όριο." + tail)
+        elif drop >= 0.7 * daily_limit:
+            add("Ημερήσιο όριο ζημιάς", "WARN", base + " Είναι πάνω από το 70% του ορίου." + tail)
+        else:
+            add("Ημερήσιο όριο ζημιάς", "PASS", base + tail)
     elif eq_dd is not None and eq_dd <= daily_limit:
         add("Ημερήσιο όριο ζημιάς", "PASS",
             f"Το μέγιστο equity drawdown όλου του τεστ ({eq_dd:.2f}) είναι κάτω από το ημερήσιο όριο ({daily_limit:.2f}). "
@@ -196,7 +242,8 @@ def evaluate(m, rules):
     else:
         add("Ημερήσιο όριο ζημιάς", "WARN",
             f"Το μέγιστο equity drawdown ({eq_dd:.2f}) ξεπερνά το ημερήσιο όριο ({daily_limit:.2f}). "
-            "Δεν μπορώ να ξέρω αν έγινε μέσα στην ίδια μέρα. ΑΒΕΒΑΙΟ: χρειάζεται έλεγχος με δεδομένα equity.")
+            "Δεν μπορώ να ξέρω αν έγινε μέσα στην ίδια μέρα. ΑΒΕΒΑΙΟ: πρόσθεσε το αρχείο equity από το tab Γράφημα του tester "
+            "(κουμπί «Προσθήκη equity» στα Αποτελέσματα) για να μετρηθεί.")
 
     # 3. Συνολικό όριο
     trailing_dd = eq_dd if eq_dd is not None else m["balance_dd_abs"]
@@ -296,6 +343,58 @@ def evaluate(m, rules):
         add("Στατιστική σημαντικότητα (t-stat)", st,
             f"t = {m['t_stat']}. Πάνω από 2 σημαίνει ότι το μέσο κέρδος δύσκολα είναι τύχη.")
 
+    # Σειρές ηττών
+    st = m.get("streaks") or {}
+    if st:
+        ww = st.get("worst_window", {})
+        parts = [f"{k} συνεχόμενες συναλλαγές: {v:.2f} ({-v / start * 100:.2f}% του κεφαλαίου)" for k, v in ww.items() if v < 0]
+        add("Σειρές ηττών", "INFO",
+            f"Μεγαλύτερη σειρά ηττών: {m['longest_losing_streak']}. Σειρές με 5 ή περισσότερες ήττες: {st.get('runs_ge5', 0)}. "
+            + ("Χειρότερο αποτέλεσμα ανά ομάδα: " + "; ".join(parts) + "." if parts else "")
+            + " Το όριο 2 ηττών της ημέρας που έχουν κάποια EA δεν σταματά σειρές που απλώνονται σε πολλές μέρες.")
+
+    # Monte Carlo
+    mc = m.get("mc")
+    if mc and mc.get("ok"):
+        b = mc["blocks"]
+        mode = rules["max_dd_mode"]
+        ps, pt = b["p_static"], b["p_trailing"]
+        txt = (f"Σε {mc['iterations']} ξαναπαιγμένες εκδοχές του τεστ (μπλοκ {mc['block_days']} ημερών, κρατά τις σειρές ηττών): "
+               f"παραβίαση static ορίου {ps}%, trailing ορίου {pt}%. Χειρότερο drawdown στο 95% των περιπτώσεων: {b['dd_p95_pct']}% του κεφαλαίου. "
+               f"Μόνο κλεισμένες συναλλαγές, άρα ο πραγματικός κίνδυνος είναι ίδιος ή λίγο μεγαλύτερος.")
+        p = ps if mode == "static" else pt if mode == "trailing" else max(ps, pt)
+        if p > 20:
+            status = "FAIL" if mode in ("static", "trailing") else "WARN"
+        elif p > 5:
+            status = "WARN"
+        else:
+            status = "PASS"
+        if mode == "unknown" and pt > 5 >= ps:
+            txt += " Το αποτέλεσμα εξαρτάται από το αν το όριο της NLF είναι static ή trailing."
+        add("Monte Carlo: συνολικό όριο", status, txt)
+        pd_ = b["p_daily"]
+        add("Monte Carlo: ημερήσιο όριο", "WARN" if pd_ > 5 else "PASS",
+            f"Πιθανότητα να ξεπεραστεί το ημερήσιο όριο ({rules['daily_dd_pct']}%) σε κάποια μέρα: {pd_}% (με κλεισμένες συναλλαγές).")
+    elif mc and mc.get("reason"):
+        add("Monte Carlo", "INFO", mc["reason"])
+
+    # Stress test κόστους
+    sx = m.get("stress")
+    if sx and sx.get("ok"):
+        if sx["pf_below_at_zero"]:
+            add("Αντοχή σε επιπλέον κόστος", "WARN",
+                f"Με τον δικό μας υπολογισμό το profit factor είναι ήδη κάτω από {sx['min_pf']} χωρίς επιπλέον κόστος.")
+        else:
+            pb = sx["pf_break"]
+            status = "WARN" if pb < 0.20 else "PASS"
+            add("Αντοχή σε επιπλέον κόστος", status,
+                f"Το profit factor πέφτει κάτω από {sx['min_pf']} αν κάθε συναλλαγή χάσει επιπλέον {pb:.2f}$ στην τιμή του χρυσού "
+                f"(με τα μέσα lots {sx['avg_lots']} είναι περίπου {pb * sx['contract'] * sx['avg_lots']:.2f}$ ανά συναλλαγή). "
+                + (f"Το καθαρό κέρδος μηδενίζεται στα {sx['profit_break']:.2f}$. " if sx.get("profit_break") else "")
+                + "Στον πραγματικό λογαριασμό το spread και το slippage είναι συνήθως μεγαλύτερα από το τεστ.")
+    elif sx and sx.get("reason"):
+        add("Αντοχή σε επιπλέον κόστος", "INFO", sx["reason"])
+
     statuses = [c["status"] for c in checks]
     hard = {"Ελάχιστη διάρκεια συναλλαγής", "Ημερήσιο όριο ζημιάς", "Συνολικό όριο ζημιάς"}
     if any(c["status"] == "FAIL" and c["name"] in hard for c in checks):
@@ -309,25 +408,61 @@ def evaluate(m, rules):
     return checks, verdict
 
 
+def render_extra(m):
+    """Γραμμές κειμένου για τα νέα μέρη (equity, Monte Carlo, stress test). Χρησιμοποιείται από την εφαρμογή και το .md."""
+    out = []
+    eq = m.get("equity")
+    if eq and "error" not in eq:
+        out += ["", "EQUITY από το γράφημα του tester:",
+                f"  Χειρότερη πτώση μέσα στη μέρα: {eq['worst_intraday_drop']} ({eq['worst_intraday_drop_pct']}%) στις {eq['worst_intraday_day']}. "
+                f"Ημέρες πάνω από το όριο: {eq['days_over_daily_limit']}.",
+                f"  Πτώση από την κορυφή: {eq['peak_drawdown']} ({eq['peak_drawdown_pct']}%). Πτώση κάτω από το αρχικό κεφάλαιο: {eq['drawdown_from_start']}.",
+                f"  Σημεία: {eq['points']} σε {eq['days']} ημέρες ({eq['points_per_day']} ανά ημέρα)."]
+    elif eq and "error" in eq:
+        out += ["", f"EQUITY: δεν διαβάστηκε. {eq['error']}"]
+    mc = m.get("mc")
+    if mc and mc.get("ok"):
+        out += ["", f"MONTE CARLO ({mc['iterations']} επαναλήψεις, {mc['days']} ημέρες συναλλαγών, όριο συνολικό {mc['max_limit']}, ημερήσιο {mc['daily_limit']}):",
+                "  Μέθοδος                     Static  Trailing  Ημερήσιο  DD 95%   Κέρδος 5%/50%/95%"]
+        for label, key in (("Ανακάτεμα ημερών", "days_shuffle"), (f"Μπλοκ {mc['block_days']} ημερών", "blocks")):
+            r = mc[key]
+            out.append(f"  {label:<26}  {r['p_static']:>5}%  {r['p_trailing']:>7}%  {r['p_daily']:>7}%  {r['dd_p95_pct']:>5}%   "
+                       f"{r['profit_p05']:.0f} / {r['profit_p50']:.0f} / {r['profit_p95']:.0f}")
+        out.append("  Τα μπλοκ κρατούν τις σειρές ηττών και είναι πιο αυστηρά. Μετράνε μόνο κλεισμένες συναλλαγές.")
+    sx = m.get("stress")
+    if sx and sx.get("ok"):
+        out += ["", f"STRESS TEST ΚΟΣΤΟΥΣ (μέσα lots {sx['avg_lots']}, επιπλέον κόστος σε $ τιμής ανά ουγγιά):",
+                "  Επιπλέον   $ ανά trade   Καθαρό κέρδος   Profit factor   Max DD (κλεισμένα)"]
+        for r in sx["rows"]:
+            out.append(f"  {r['extra']:<9.2f}  {r['cost_per_trade']:>11.2f}   {r['net']:>13.2f}   {str(r['pf']):>13}   {r['dd']:>9.2f} ({r['dd_pct']}%)")
+        out.append("  Το profit factor εδώ είναι δικός μας υπολογισμός από τις συναλλαγές και διαφέρει λίγο από του MT5.")
+    return out
+
+
 def render_markdown(runs):
     """runs: λίστα από dict με ea_name, symbol, timeframe, date_from, date_to, metrics (dict) και verdict."""
     out = ["# Σύγκριση EA", "",
            "Το αποτέλεσμα ενός backtest δεν εγγυάται μελλοντικό κέρδος. Το equity drawdown προέρχεται από την αναφορά MT5.", "",
-           "| EA | Σύμβολο | Απόφαση | Καθαρό κέρδος | Profit factor | Συναλλαγές | Max DD (balance) | Καλύτερη μέρα |",
-           "|---|---|---|---|---|---|---|---|"]
+           "| EA | Σύμβολο | Περίοδος | Απόφαση | Καθαρό κέρδος | Profit factor | Συναλλαγές | Max DD (balance) | Καλύτερη μέρα |",
+           "|---|---|---|---|---|---|---|---|---|"]
     for r in runs:
         m = r.get("metrics") or {}
+        per = f"{r.get('date_from') or ''} έως {r.get('date_to') or ''}".strip() if r.get("date_from") else ""
         if "error" in m or not m:
-            out.append(f"| {r['ea_name']} | {r.get('symbol','')} | Χωρίς αποτέλεσμα | | | | | |")
+            out.append(f"| {r['ea_name']} | {r.get('symbol','')} | {per} | Χωρίς αποτέλεσμα | | | | | |")
             continue
-        out.append(f"| {r['ea_name']} | {r.get('symbol','')} {r.get('timeframe','')} | {r.get('verdict','')} | "
+        out.append(f"| {r['ea_name']} | {r.get('symbol','')} {r.get('timeframe','')} | {per} | {r.get('verdict','')} | "
                    f"{m['net_profit']} ({m['net_profit_pct']}%) | {m['profit_factor']} | {m['trades']} | "
                    f"{m['balance_dd_abs']} ({m['balance_dd_pct']}%) | {m['best_day_share_pct']}% |")
     for r in runs:
         m = r.get("metrics") or {}
         if "checks" not in m:
             continue
-        out += ["", f"## {r['ea_name']}", f"Απόφαση: **{m['verdict']}**", ""]
+        per = f" ({r['date_from']} έως {r['date_to']})" if r.get("date_from") else ""
+        out += ["", f"## {r['ea_name']}{per}", f"Απόφαση: **{m['verdict']}**", ""]
         for c in m["checks"]:
             out.append(f"- {c['status']}: {c['name']}. {c['text']}")
+        extra = render_extra(m)
+        if extra:
+            out += ["", "```"] + [x for x in extra if x != ""] + ["```"]
     return "\n".join(out) + "\n"

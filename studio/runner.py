@@ -114,6 +114,6 @@ def run_job(job, cancel=lambda: False, log=print):
     return result
 
 
-def analyze_existing(report_path, rules):
+def analyze_existing(report_path, rules, equity_path=None):
     parsed = parse_report(report_path)
-    return analyze(parsed, rules), parsed["meta"]
+    return analyze(parsed, rules, equity_path), parsed["meta"]

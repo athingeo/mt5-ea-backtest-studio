@@ -2,20 +2,20 @@ import json
 import os
 import shutil
 import sys
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 from PySide6.QtCore import QDate, Qt, QThread, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QComboBox, QDateEdit, QDoubleSpinBox, QFileDialog,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDateEdit, QDoubleSpinBox, QFileDialog,
     QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
     QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox, QTableWidget,
     QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from . import APP_TITLE, VERSION
-from .analysis import render_markdown
+from .analysis import render_extra, render_markdown
 from .changelog import CHANGES
 from .config import DEFAULT_RULES, JOBS_DIR, load_config, save_config
 from .database import add_run, delete_run, get_run, init_db, list_runs, update_run
@@ -49,18 +49,18 @@ class QueueWorker(QThread):
         self._cancel = True
 
     def run(self):
-        for row, run_id, ea, set_file in self.items:
+        for row, run_id, ea, set_file, settings, label in self.items:
             if self._cancel:
                 self.status.emit(row, "Ακυρώθηκε")
                 continue
-            self.status.emit(row, "Τρέχει...")
-            job = dict(self.base_job, ea=ea, set_file=set_file)
+            self.status.emit(row, f"Τρέχει {label}...")
+            job = dict(self.base_job, ea=ea, set_file=set_file, settings=settings)
             try:
                 result = run_job(job, cancel=lambda: self._cancel, log=self.message.emit)
             except Exception as e:
                 result = {"status": "Σφάλμα", "log": str(e), "report_path": "", "metrics": None,
                           "verdict": "", "ea_style": job.get("ea_style", 0), "ini_path": ""}
-            self.status.emit(row, result["status"] + (f" · {result['verdict']}" if result.get("verdict") else ""))
+            self.status.emit(row, f"{label}: " + result["status"] + (f" · {result['verdict']}" if result.get("verdict") else ""))
             self.job_finished.emit(row, run_id, result)
         self.all_done.emit()
 
@@ -163,6 +163,10 @@ class MainWindow(QMainWindow):
         form.addRow("Νόμισμα", self.currency)
         form.addRow("Μόχλευση 1:x", self.leverage)
         form.addRow("Μοντέλο ticks", self.model)
+        self.split_years = QCheckBox("Τρέξε και ξεχωριστά για κάθε ημερολογιακό έτος (πιο αργό)")
+        self.split_years.setToolTip("Κάθε EA τρέχει μία φορά για όλη την περίοδο και μία φορά για κάθε έτος μέσα σε αυτήν. "
+                                    "Δείχνει αν το EA δουλεύει σε κάθε χρονιά και όχι μόνο συνολικά.")
+        form.addRow("", self.split_years)
         layout.addWidget(group)
 
         top = QHBoxLayout()
@@ -240,6 +244,23 @@ class MainWindow(QMainWindow):
             "model": self.model.currentData(),
         }
 
+    def _periods(self, s):
+        """Λίστα (ετικέτα, από, έως). Πάντα η πλήρης περίοδος. Με την επιλογή του έτους προστίθεται ένα τεστ ανά έτος."""
+        full = [("όλη η περίοδος", s["date_from"], s["date_to"])]
+        if not self.split_years.isChecked():
+            return full
+        d0 = date.fromisoformat(s["date_from"])
+        d1 = date.fromisoformat(s["date_to"])
+        if d0.year == d1.year:
+            return full
+        out = list(full)
+        for y in range(d0.year, d1.year + 1):
+            a = max(d0, date(y, 1, 1))
+            b = min(d1, date(y, 12, 31))
+            if (b - a).days >= 30:
+                out.append((str(y), a.isoformat(), b.isoformat()))
+        return out
+
     def start_queue(self):
         terminal = self.terminal_combo.currentData()
         if not terminal:
@@ -259,6 +280,7 @@ class MainWindow(QMainWindow):
         self.cfg["selected_terminal"] = terminal
         save_config(self.cfg)
         tinfo = next((t for t in self.cfg["terminals"] if t["path"] == terminal), {"name": ""})
+        periods = self._periods(s)
         items = []
         for r in range(self.queue.rowCount()):
             ea = self.queue.item(r, 0).text()
@@ -266,12 +288,13 @@ class MainWindow(QMainWindow):
             if not Path(ea).is_file():
                 self.queue.item(r, 2).setText("Το αρχείο λείπει")
                 continue
-            run_id = add_run({
-                "created_at": datetime.now().isoformat(timespec="seconds"),
-                "terminal_name": tinfo["name"], "terminal_path": terminal, "ea_name": Path(ea).name,
-                "symbol": s["symbol"], "timeframe": s["timeframe"], "date_from": s["date_from"],
-                "date_to": s["date_to"], "status": "Στην ουρά"})
-            items.append((r, run_id, ea, setf))
+            for label, d_from, d_to in periods:
+                run_id = add_run({
+                    "created_at": datetime.now().isoformat(timespec="seconds"),
+                    "terminal_name": tinfo["name"], "terminal_path": terminal, "ea_name": Path(ea).name,
+                    "symbol": s["symbol"], "timeframe": s["timeframe"], "date_from": d_from,
+                    "date_to": d_to, "status": "Στην ουρά"})
+                items.append((r, run_id, ea, setf, dict(s, date_from=d_from, date_to=d_to), label))
             self.queue.item(r, 2).setText("Στην ουρά")
         if not items:
             return
@@ -284,7 +307,7 @@ class MainWindow(QMainWindow):
         self.worker.finished.connect(self._worker_cleanup)
         self.start_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
-        self.log.appendPlainText(f"Ξεκίνησε η ουρά με {len(items)} EA.")
+        self.log.appendPlainText(f"Ξεκίνησε η ουρά με {len(items)} τεστ.")
         self.worker.start()
 
     def stop_queue(self):
@@ -337,12 +360,16 @@ class MainWindow(QMainWindow):
         b6 = QPushButton("Καθαρισμός αποτυχημένων")
         b6.setObjectName("secondary")
         b6.clicked.connect(self.delete_failed)
-        for b in (b1, b2, b3, b4, b5, b6):
+        b7 = QPushButton("Προσθήκη equity (.csv)...")
+        b7.setObjectName("secondary")
+        b7.setToolTip("Πρόσθεσε το αρχείο γραφήματος του tester για να μετρηθεί το ημερήσιο όριο με πραγματικό equity.")
+        b7.clicked.connect(self.add_equity)
+        for b in (b1, b7, b2, b3, b4, b5, b6):
             top.addWidget(b)
         top.addStretch()
         layout.addLayout(top)
-        self.results = QTableWidget(0, 10)
-        self.results.setHorizontalHeaderLabels(["ID", "Ημερομηνία", "EA", "Σύμβολο", "Απόφαση", "Καθαρό κέρδος",
+        self.results = QTableWidget(0, 11)
+        self.results.setHorizontalHeaderLabels(["ID", "Ημερομηνία", "EA", "Σύμβολο", "Περίοδος", "Απόφαση", "Καθαρό κέρδος",
                                                 "Profit factor", "Συναλλαγές", "Max DD balance", "Κατάσταση"])
         self.results.horizontalHeader().setStretchLastSection(True)
         self.results.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -368,14 +395,15 @@ class MainWindow(QMainWindow):
                 except Exception:
                     m = {}
             good = m and "error" not in m
+            period = f"{run['date_from']} έως {run['date_to']}" if run.get("date_from") else ""
             vals = [run["id"], run["created_at"].replace("T", " "), run["ea_name"],
-                    f"{run['symbol']} {run['timeframe']}", run.get("verdict") or "",
+                    f"{run['symbol']} {run['timeframe']}", period, run.get("verdict") or "",
                     f"{m['net_profit']} ({m['net_profit_pct']}%)" if good else "",
                     m["profit_factor"] if good else "", m["trades"] if good else "",
                     f"{m['balance_dd_abs']} ({m['balance_dd_pct']}%)" if good else "", run["status"]]
             for c, v in enumerate(vals):
                 item = QTableWidgetItem("" if v is None else str(v))
-                if c == 4 and v in VERDICT_COLORS:
+                if c == 5 and v in VERDICT_COLORS:
                     item.setForeground(QColor(VERDICT_COLORS[v]))
                 self.results.setItem(r, c, item)
         self.results.resizeColumnsToContents()
@@ -407,7 +435,7 @@ class MainWindow(QMainWindow):
                           f"Max equity drawdown από την κορυφή: {m['report_equity_dd_abs']} ({m['report_equity_dd_pct']}%) · "
                           f"Προμήθειες: {m['commission_total']} · Swap: {m['swap_total']}",
                           "Κέρδος ανά μήνα: " + ", ".join(f"{k}: {v}" for k, v in m["months"].items()),
-                          "", "Υπενθύμιση: ένα καλό backtest δεν εγγυάται μελλοντικό κέρδος."]
+                          ] + render_extra(m) + ["", "Υπενθύμιση: ένα καλό backtest δεν εγγυάται μελλοντικό κέρδος."]
             elif "error" in m:
                 lines += ["", m["error"]]
         self.details.setPlainText("\n".join(lines))
@@ -416,8 +444,14 @@ class MainWindow(QMainWindow):
         p, _ = QFileDialog.getOpenFileName(self, "Διάλεξε αναφορά MT5", "", "Αναφορά (*.htm *.html)")
         if not p:
             return
+        eq_path = None
+        if QMessageBox.question(self, "Equity",
+                                "Έχεις και το αρχείο equity από το tab Γράφημα του tester για αυτή την αναφορά;\n"
+                                "Με αυτό μετράται το ημερήσιο όριο με πραγματικό equity. Αν όχι, πάτα Όχι.") == QMessageBox.StandardButton.Yes:
+            eq_path, _ = QFileDialog.getOpenFileName(self, "Διάλεξε αρχείο equity", "", "Αρχείο equity (*.csv *.txt)")
+            eq_path = eq_path or None
         try:
-            metrics, meta = analyze_existing(p, self.cfg["rules"])
+            metrics, meta = analyze_existing(p, self.cfg["rules"], eq_path)
         except Exception as e:
             QMessageBox.critical(self, "Σφάλμα ανάγνωσης", str(e))
             return
@@ -430,6 +464,28 @@ class MainWindow(QMainWindow):
             "log": metrics.get("error", "")})
         self.refresh_results()
         self.log.appendPlainText(f"Αναλύθηκε η αναφορά {Path(p).name} (#{run_id}).")
+
+    def add_equity(self):
+        run = self._selected_run()
+        if not run or not run.get("report_path") or not Path(run["report_path"]).exists():
+            QMessageBox.information(self, "Equity", "Διάλεξε πρώτα ένα τεστ που έχει αρχείο αναφοράς.")
+            return
+        p, _ = QFileDialog.getOpenFileName(self, "Διάλεξε αρχείο equity (από το tab Γράφημα του tester)", "",
+                                           "Αρχείο equity (*.csv *.txt)")
+        if not p:
+            return
+        try:
+            metrics, _meta = analyze_existing(run["report_path"], self.cfg["rules"], p)
+        except Exception as e:
+            QMessageBox.critical(self, "Σφάλμα ανάγνωσης", str(e))
+            return
+        eq = metrics.get("equity")
+        if eq and "error" in eq:
+            QMessageBox.warning(self, "Equity", eq["error"])
+            return
+        update_run(run["id"], verdict=metrics.get("verdict", ""), metrics_json=json.dumps(metrics, ensure_ascii=False))
+        self.refresh_results()
+        self.log.appendPlainText(f"Προστέθηκε equity στο τεστ #{run['id']}. Απόφαση: {metrics.get('verdict', '')}.")
 
     def open_report(self):
         run = self._selected_run()
