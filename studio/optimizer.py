@@ -216,3 +216,88 @@ def split_periods(d_from, d_to, split):
     if not (d_from < split <= d_to):
         raise ValueError("Η ημερομηνία χωρισμού πρέπει να είναι μέσα στην περίοδο.")
     return (d_from, split - timedelta(days=1)), (split, d_to)
+
+
+# ---------- Δημιουργία .set από το .mq5 ----------
+NUM_TYPES = {"int", "uint", "long", "ulong", "short", "ushort", "char", "uchar"}
+FLOAT_TYPES = {"double", "float"}
+_INPUT_RE = re.compile(r"^\s*(?:sinput|input)\s+([A-Za-z_]\w*)\s+([A-Za-z_]\w*)\s*=\s*([^;]+?)\s*;\s*(?://\s*(.*))?$")
+_GROUP_RE = re.compile(r'^\s*(?:sinput|input)\s+group\s+"([^"]*)"')
+_NUM_LITERAL = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
+
+
+def parse_mq5_inputs(path):
+    """Διαβάζει τα input από πηγαίο κώδικα .mq5. Επιστρέφει λίστα dict:
+    name, type, value, comment, group, kind (int, float, bool, string, other), optimizable.
+    Παραμέτρους με τιμή που δεν είναι απλός αριθμός, true/false ή κείμενο (enum, παράσταση) τις παραλείπει,
+    ώστε το MT5 να χρησιμοποιήσει την προεπιλογή του EA."""
+    out = []
+    group = ""
+    for raw in read_text_any(path).splitlines():
+        g = _GROUP_RE.match(raw)
+        if g:
+            group = g.group(1).strip("= ").strip()
+            continue
+        m = _INPUT_RE.match(raw)
+        if not m:
+            continue
+        typ, name, val, comment = m.group(1), m.group(2), m.group(3).strip(), (m.group(4) or "").strip()
+        kind = None
+        if typ in NUM_TYPES and _NUM_LITERAL.match(val):
+            kind = "int"
+        elif typ in FLOAT_TYPES and _NUM_LITERAL.match(val):
+            kind = "float"
+        elif typ == "bool" and val in ("true", "false"):
+            kind = "bool"
+        elif typ == "string" and len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+            kind, val = "string", val[1:-1]
+        if kind is None:
+            continue
+        out.append({"name": name, "type": typ, "value": val, "comment": comment, "group": group,
+                    "kind": kind, "optimizable": kind in ("int", "float")})
+    return out
+
+
+def _nice_step(raw, integer):
+    import math
+    if raw <= 0:
+        return 1.0 if integer else 0.1
+    mag = 10 ** math.floor(math.log10(raw))
+    best = min((m * mag for m in (1, 2, 2.5, 5, 10)), key=lambda s: abs(s - raw))
+    if integer:
+        best = max(1, round(best))
+    return best
+
+
+def suggest_range(item, spread=0.3, points=5):
+    """Προτείνει (από, βήμα, έως) γύρω από την τιμή, με στρογγυλά βήματα. Ακέραιοι: βήμα τουλάχιστον 1."""
+    v = float(item["value"])
+    integer = item["kind"] == "int"
+    if v == 0:
+        lo, hi = (0.0, 4.0) if integer else (0.0, 1.0)
+    else:
+        lo, hi = sorted((v * (1 - spread), v * (1 + spread)))
+    step = _nice_step((hi - lo) / (points - 1), integer)
+    if v == 0:
+        lo = 0.0
+    else:
+        lo = round((v - step * (points - 1) / 2) / step) * step     # η τιμή του EA μένει στη μέση
+        if v > 0 and lo < 0:
+            lo = 0.0
+    hi = lo + step * (points - 1)
+    if integer:
+        return str(int(lo)), str(int(step)), str(int(hi))
+    return f"{round(lo, 4):g}", f"{step:g}", f"{round(hi, 4):g}"
+
+
+def write_set(path, rows, note=""):
+    """rows: λίστα dict με name, value, optimize (bool), start, step, stop. Γράφει .set UTF-16 όπως το MT5."""
+    lines = ["; saved by MT5 EA Backtest Studio"] + ([f"; {note}"] if note else [])
+    for r in rows:
+        if r.get("optimize"):
+            lines.append(f"{r['name']}={r['value']}||{r['start']}||{r['step']}||{r['stop']}||Y")
+        else:
+            lines.append(f"{r['name']}={r['value']}")
+    text = "\r\n".join(lines) + "\r\n"
+    Path(path).write_bytes(b"\xff\xfe" + text.encode("utf-16-le"))
+    return str(path)

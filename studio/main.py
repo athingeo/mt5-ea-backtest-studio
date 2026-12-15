@@ -8,7 +8,7 @@ from pathlib import Path
 from PySide6.QtCore import QDate, Qt, QThread, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDateEdit, QDoubleSpinBox, QFileDialog,
+    QAbstractItemView, QDialog, QApplication, QCheckBox, QComboBox, QDateEdit, QDoubleSpinBox, QFileDialog,
     QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
     QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QTableWidget,
     QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
@@ -93,6 +93,144 @@ def fit_columns(table, stretch_col=None, max_width=380, pad=34):
     if stretch_col is not None:
         hdr.setSectionResizeMode(stretch_col, QHeaderView.ResizeMode.Stretch)
     hdr.setStretchLastSection(stretch_col is None or stretch_col == n - 1)
+
+
+class SetEditor(QDialog):
+    """Φτιάχνει αρχείο .set με εύρη από τα input ενός .mq5. Ο χρήστης βάζει τικ στις παραμέτρους που θέλει να δοκιμάσει."""
+    COLS = ["Δοκίμασε", "Παράμετρος", "Περιγραφή", "Τιμή", "Από", "Βήμα", "Έως"]
+
+    def __init__(self, items, ea_name, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(f"Φτιάξε .set για {ea_name}")
+        self.resize(1000, 640)
+        self.items = items
+        self.saved_path = ""
+        layout = QVBoxLayout(self)
+        info = QLabel("Βάλε τικ στις παραμέτρους που θέλεις να δοκιμάσει το MT5. Η εφαρμογή προτείνει εύρη γύρω από την τιμή του EA, "
+                      "τα οποία μπορείς να αλλάξεις. Λίγες παράμετροι δίνουν πιο αξιόπιστο αποτέλεσμα από πολλές. "
+                      "Δοκίμασε 3 έως 5. Μην αλλάζεις το ρίσκο ανά συναλλαγή και τα όρια της εταιρείας.")
+        info.setWordWrap(True)
+        info.setStyleSheet("color:#9aabba;")
+        layout.addWidget(info)
+        self.table = QTableWidget(len(items), len(self.COLS))
+        self.table.setHorizontalHeaderLabels(self.COLS)
+        style_table(self.table, row_height=30)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked | QAbstractItemView.EditTrigger.SelectedClicked
+                                   | QAbstractItemView.EditTrigger.EditKeyPressed)
+        self.checks = []
+        for r, it in enumerate(items):
+            cb = QCheckBox()
+            cb.setEnabled(it["optimizable"])
+            cb.toggled.connect(lambda on, row=r: self._toggled(row, on))
+            holder = QWidget()
+            hl = QHBoxLayout(holder)
+            hl.setContentsMargins(14, 0, 0, 0)
+            hl.addWidget(cb)
+            self.table.setCellWidget(r, 0, holder)
+            self.checks.append(cb)
+            label = it["group"] + (": " + it["comment"] if it["comment"] else "") if it["group"] else it["comment"]
+            for c, v in ((1, it["name"]), (2, label), (3, it["value"]), (4, ""), (5, ""), (6, "")):
+                cell = QTableWidgetItem(v)
+                if c in (1, 2):
+                    cell.setFlags(cell.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                if c == 3 and it["kind"] == "bool":
+                    cell.setToolTip("Γράψε true ή false")
+                self.table.setItem(r, c, cell)
+        self.table.setColumnWidth(0, 90)
+        self.table.setColumnWidth(1, 190)
+        self.table.setColumnWidth(2, 360)
+        for c in (3, 4, 5, 6):
+            self.table.setColumnWidth(c, 90)
+        self.table.itemChanged.connect(lambda _i: self._update_count())
+        layout.addWidget(self.table)
+        self.count = QLabel("")
+        self.count.setWordWrap(True)
+        layout.addWidget(self.count)
+        bar = QHBoxLayout()
+        save = QPushButton("Σώσε .set και χρησιμοποίησέ το")
+        save.clicked.connect(self.save)
+        cancel = QPushButton("Άκυρο")
+        cancel.setObjectName("secondary")
+        cancel.clicked.connect(self.reject)
+        bar.addWidget(save)
+        bar.addWidget(cancel)
+        bar.addStretch()
+        layout.addLayout(bar)
+        self._update_count()
+
+    def _toggled(self, row, on):
+        it = self.items[row]
+        self.table.blockSignals(True)
+        if on:
+            if not self.table.item(row, 4).text().strip():
+                lo, st, hi = opt.suggest_range(it)
+                for c, v in ((4, lo), (5, st), (6, hi)):
+                    self.table.item(row, c).setText(v)
+        self.table.blockSignals(False)
+        self._update_count()
+
+    def rows(self):
+        out = []
+        for r, it in enumerate(self.items):
+            on = self.checks[r].isChecked()
+            val = self.table.item(r, 3).text().strip()
+            if it["kind"] == "bool":
+                val = val.lower()
+            out.append({"name": it["name"], "value": val, "optimize": on,
+                        "start": self.table.item(r, 4).text().strip(), "step": self.table.item(r, 5).text().strip(),
+                        "stop": self.table.item(r, 6).text().strip()})
+        return out
+
+    def problems(self):
+        msgs = []
+        for r, row in enumerate(self.rows()):
+            it = self.items[r]
+            if it["kind"] in ("int", "float") and opt._to_float(row["value"]) is None:
+                msgs.append(f"{row['name']}: η τιμή πρέπει να είναι αριθμός.")
+            if it["kind"] == "bool" and row["value"] not in ("true", "false"):
+                msgs.append(f"{row['name']}: γράψε true ή false.")
+            if row["optimize"]:
+                a, s, b = (opt._to_float(row[k]) for k in ("start", "step", "stop"))
+                if a is None or s is None or b is None or s <= 0 or b < a:
+                    msgs.append(f"{row['name']}: έλεγξε Από, Βήμα και Έως (το βήμα πρέπει να είναι πάνω από 0 και το Έως όχι μικρότερο από το Από).")
+        return msgs
+
+    def _update_count(self):
+        sel = [r for r in self.rows() if r["optimize"]]
+        if not sel:
+            self.count.setText("Δεν έχεις επιλέξει καμία παράμετρο.")
+            self.count.setStyleSheet("color:#f2c94c;")
+            return
+        probs = self.problems()
+        if probs:
+            self.count.setText(probs[0])
+            self.count.setStyleSheet("color:#eb5757;")
+            return
+        n = opt.count_combinations(sel)
+        note = ""
+        if len(sel) > 5:
+            note = " Πάρα πολλές παράμετροι. Αυξάνεται ο κίνδυνος το αποτέλεσμα να ταιριάζει μόνο στο παρελθόν."
+        elif n and n > 20000:
+            note = " Πολλοί συνδυασμοί. Χρησιμοποίησε Genetic."
+        self.count.setText(f"{len(sel)} παράμετροι, {n:,} συνδυασμοί.{note}".replace(",", "."))
+        self.count.setStyleSheet("color:#79d3c3;" if not note else "color:#f2c94c;")
+
+    def save(self):
+        if not any(c.isChecked() for c in self.checks):
+            QMessageBox.warning(self, "Καμία παράμετρος", "Βάλε τικ σε τουλάχιστον μία παράμετρο.")
+            return
+        probs = self.problems()
+        if probs:
+            QMessageBox.warning(self, "Έλεγξε τις τιμές", "\n".join(probs[:6]))
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Σώσε το .set", "optimization.set", "Set files (*.set)")
+        if not path:
+            return
+        if not path.lower().endswith(".set"):
+            path += ".set"
+        opt.write_set(path, self.rows(), note="φτιάχτηκε από το .mq5")
+        self.saved_path = path
+        self.accept()
 
 
 class CopyWorker(QThread):
@@ -747,9 +885,13 @@ class MainWindow(QMainWindow):
         b2 = QPushButton("Διάλεξε .set")
         b2.setObjectName("secondary")
         b2.clicked.connect(self.opt_pick_set)
+        b3 = QPushButton("Φτιάξε .set από το EA")
+        b3.setToolTip("Δεν έχεις .set; Η εφαρμογή διαβάζει τις παραμέτρους από το αρχείο .mq5 του EA και σε αφήνει να διαλέξεις ποιες θα δοκιμαστούν.")
+        b3.clicked.connect(self.opt_make_set)
         r2 = QHBoxLayout()
         r2.addWidget(self.opt_set)
         r2.addWidget(b2)
+        r2.addWidget(b3)
         w2 = QWidget()
         w2.setLayout(r2)
         form.addRow("EA", w1)
@@ -850,6 +992,35 @@ class MainWindow(QMainWindow):
         p, _ = QFileDialog.getOpenFileName(self, "Διάλεξε αρχείο .set", "", "Set files (*.set)")
         if p:
             self.opt_load_set(p)
+
+    def opt_make_set(self):
+        ea = self.opt_ea.text().strip()
+        mq5 = ""
+        if ea.lower().endswith(".mq5") and Path(ea).is_file():
+            mq5 = ea
+        elif ea:
+            cand = Path(ea).with_suffix(".mq5")
+            if cand.is_file():
+                mq5 = str(cand)
+        if not mq5:
+            QMessageBox.information(self, "Χρειάζεται το .mq5",
+                                    "Για να διαβάσω τις παραμέτρους χρειάζομαι το αρχείο πηγαίου κώδικα του EA (.mq5). "
+                                    "Διάλεξέ το στο επόμενο παράθυρο.")
+            mq5, _ = QFileDialog.getOpenFileName(self, "Διάλεξε το .mq5 του EA", "", "MQL5 source (*.mq5)")
+            if not mq5:
+                return
+        try:
+            items = opt.parse_mq5_inputs(mq5)
+        except Exception as e:
+            QMessageBox.warning(self, "Αρχείο .mq5", f"Δεν μπόρεσα να διαβάσω το αρχείο: {e}")
+            return
+        if not items:
+            QMessageBox.warning(self, "Χωρίς παραμέτρους", "Δεν βρήκα παραμέτρους input σε αυτό το αρχείο.")
+            return
+        dlg = SetEditor(items, Path(mq5).name, self)
+        if dlg.exec() and dlg.saved_path:
+            self.opt_load_set(dlg.saved_path)
+            self.log.appendPlainText(f"Φτιάχτηκε το .set: {dlg.saved_path}")
 
     def opt_load_set(self, path):
         try:
