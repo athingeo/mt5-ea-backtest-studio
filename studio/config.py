@@ -18,7 +18,7 @@ DEFAULT_RULES = {
     "start_balance": 50000.0,
     "daily_dd_pct": 3.0,
     "max_dd_pct": 4.0,
-    "max_dd_mode": "trailing",     # unknown, static, trailing. Ο χρήστης επιβεβαίωσε στις 2026-12-14 ότι το όριο της NLF είναι trailing.
+    "max_dd_mode": "static",       # unknown, static, trailing. Η σελίδα της NLF (Instant Flex) γράφει «4% (Static)» για το Max Drawdown (screenshot χρήστη, 2026-12-15).
     "risk_per_trade_pct": 1.0,
     "min_hold_sec": 120,
     "best_day_max_pct": 15.0,
@@ -54,8 +54,9 @@ def load_config():
     cfg.setdefault("ea_style", 0)
     rules = dict(DEFAULT_RULES)
     rules.update(cfg.get("rules", {}))
-    if rules.get("max_dd_mode") == "unknown":
-        rules["max_dd_mode"] = "trailing"   # μετανάστευση: το trailing επιβεβαιώθηκε
+    if cfg.get("rules_schema", 0) < 2:
+        rules["max_dd_mode"] = "static"     # μετανάστευση: η σελίδα της NLF γράφει Static για το Max Drawdown
+        cfg["rules_schema"] = 2
     cfg["rules"] = rules
     settings = dict(DEFAULT_SETTINGS)
     settings.update(cfg.get("settings", {}))
