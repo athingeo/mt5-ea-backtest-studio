@@ -8,6 +8,7 @@ from . import mt5
 from .analysis import analyze
 from .config import JOBS_DIR
 from .report import parse_report
+from .optimizer import parse_opt_xml
 
 
 def run_job(job, cancel=lambda: False, log=print):
@@ -123,3 +124,95 @@ def run_job(job, cancel=lambda: False, log=print):
 def analyze_existing(report_path, rules, equity_path=None):
     parsed = parse_report(report_path)
     return analyze(parsed, rules, equity_path), parsed["meta"]
+
+
+def run_optimization(job, cancel=lambda: False, log=print):
+    """Τρέχει optimization στο MT5 για μία περίοδο. job: terminal, ea, set_file (με εύρη), settings, ea_style.
+    settings έχουν επιπλέον: optimization (1 πλήρης, 2 genetic) και criterion.
+    Επιστρέφει dict: status, passes, info, xml_path, log, ea_style, job_dir."""
+    terminal = job["terminal"]
+    s = job["settings"]
+    result = {"status": "", "passes": [], "info": {}, "xml_path": "", "log": "",
+              "ea_style": job.get("ea_style", 0), "job_dir": ""}
+    if not mt5.validate_terminal(terminal):
+        result["status"] = "Σφάλμα"
+        result["log"] = "Η διαδρομή του MT5 δεν είναι πια έγκυρη."
+        return result
+    if mt5.terminal_running(terminal):
+        result["status"] = "Σφάλμα"
+        result["log"] = ("Αυτό το MT5 είναι ήδη ανοιχτό. Κλείσε το ή χρησιμοποίησε αντίγραφο για τεστ "
+                         "(καρτέλα MT5 Terminals).")
+        return result
+    if not job.get("set_file"):
+        result["status"] = "Σφάλμα"
+        result["log"] = "Χρειάζεται αρχείο .set με τα εύρη των παραμέτρων."
+        return result
+    tag = f"BSO_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{mt5.safe_name(Path(job['ea']).stem)[:24]}"
+    job_dir = JOBS_DIR / tag
+    job_dir.mkdir(parents=True, exist_ok=True)
+    result["job_dir"] = str(job_dir)
+    try:
+        rel = mt5.prepare_ea(job["ea"], terminal, log)
+        set_name = mt5.copy_set_file(job["set_file"], terminal)
+    except Exception as e:
+        result["status"] = "Σφάλμα"
+        result["log"] = str(e)
+        return result
+    first = job.get("ea_style", 0)
+    order = list(range(len(mt5.EA_STYLES)))
+    order = order[first:] + order[:first]
+    xml = None
+    new_log = ""
+    outcome = ""
+    for idx in order:
+        expert_value = mt5.EA_STYLES[idx].format(rel=rel)
+        ini_text = mt5.make_tester_ini(expert_value, s["symbol"], s["timeframe"], s["date_from"], s["date_to"],
+                                       f"{float(s['deposit']):.2f}", s["currency"], s["leverage"], s["model"],
+                                       tag, set_name, optimization=s.get("optimization", 2),
+                                       criterion=s.get("criterion", 0))
+        ini_path = job_dir / f"optimizer_{idx}.ini"
+        ini_path.write_text(ini_text, encoding="utf-8")
+        log(f"Εκκίνηση optimization στο MT5 (τρόπος διαδρομής EA {idx + 1} από {len(order)}). Μπορεί να πάρει ώρες...")
+        started = time.time()
+        log_state = mt5.tester_log_state(terminal)
+        outcome = mt5.run_tester(terminal, ini_path, cancel=cancel, log=log, start_grace=300, timeout=24 * 3600)
+        if outcome == "cancelled":
+            result["status"] = "Ακυρώθηκε"
+            return result
+        xml = mt5.find_report(terminal, tag, started, suffixes=(".xml",))
+        if xml:
+            result["ea_style"] = idx
+            break
+        new_log = mt5.tester_log_since(terminal, log_state)
+        diag = mt5.diagnose_log(new_log)
+        if diag == "symbol":
+            result["status"] = "Λάθος σύμβολο"
+            result["log"] = f"Το MT5 δεν βρίσκει το σύμβολο «{s['symbol']}» στον broker αυτού του λογαριασμού."
+            return result
+        if outcome == "timeout":
+            break
+        if diag == "ea_not_found" or not new_log.strip():
+            continue
+        break
+    if not xml:
+        html = mt5.find_report(terminal, tag, time.time() - 3600 * 24)
+        result["status"] = "Χωρίς αποτελέσματα"
+        tail = mt5.clean_log(new_log) if new_log.strip() else mt5.tester_log_tail(terminal)
+        result["log"] = ("Το MT5 δεν έγραψε αρχείο αποτελεσμάτων optimization (XML)."
+                         + (" Βγήκε αναφορά απλού τεστ. Έλεγξε ότι το .set έχει παραμέτρους με τικ στο Optimization." if html else "")
+                         + "\nΑν το optimization έτρεξε κανονικά στο MT5, άνοιξε το MT5, πήγαινε στο Strategy Tester, "
+                           "καρτέλα Optimization Results, δεξί κλικ, Export to XML, και πάτα «Εισαγωγή αποτελεσμάτων .xml» στην εφαρμογή."
+                         + (f"\nΜηνύματα του tester log:\n{tail}" if tail else ""))
+        return result
+    kept = job_dir / "optimization.xml"
+    shutil.copy2(xml, kept)
+    result["xml_path"] = str(kept)
+    try:
+        passes, info = parse_opt_xml(kept)
+    except Exception as e:
+        result["status"] = "Σφάλμα ανάγνωσης"
+        result["log"] = f"Το αρχείο αποθηκεύτηκε αλλά δεν διαβάστηκε: {e}"
+        return result
+    result["passes"], result["info"] = passes, info
+    result["status"] = "Ολοκληρώθηκε"
+    return result

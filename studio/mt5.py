@@ -154,7 +154,8 @@ def copy_set_file(set_path, terminal_path):
 
 
 def make_tester_ini(expert_value, symbol, timeframe, date_from, date_to,
-                    deposit, currency, leverage, model, report_name, set_name=None, keep_open=False):
+                    deposit, currency, leverage, model, report_name, set_name=None, keep_open=False,
+                    optimization=0, criterion=0):
     lines = [
         "[Tester]",
         f"Expert={expert_value}",
@@ -171,7 +172,11 @@ def make_tester_ini(expert_value, symbol, timeframe, date_from, date_to,
         f"Deposit={deposit}",
         f"Currency={currency}",
         f"Leverage={leverage}",
-        "Optimization=0",
+        f"Optimization={int(optimization)}",
+    ]
+    if optimization:
+        lines.append(f"OptimizationCriterion={int(criterion)}")
+    lines += [
         "Visual=0",
         "UseLocal=1",
         "UseRemote=0",
@@ -184,7 +189,7 @@ def make_tester_ini(expert_value, symbol, timeframe, date_from, date_to,
     return "\n".join(lines)
 
 
-def find_report(terminal_path, report_name, since):
+def find_report(terminal_path, report_name, since, suffixes=(".htm", ".html")):
     """Ψάχνει την αναφορά στον φάκελο εγκατάστασης και στον φάκελο δεδομένων."""
     install = Path(terminal_path).parent
     data = find_data_dir(terminal_path)
@@ -196,7 +201,7 @@ def find_report(terminal_path, report_name, since):
         if not f.is_dir():
             continue
         for p in f.glob(f"{report_name}*"):
-            if p.suffix.lower() in (".htm", ".html") and p.stat().st_mtime >= since - 5:
+            if p.suffix.lower() in suffixes and p.stat().st_mtime >= since - 5:
                 if best is None or p.stat().st_mtime > best.stat().st_mtime:
                     best = p
     return best
@@ -303,7 +308,11 @@ def run_tester(terminal_path, ini_path, cancel=lambda: False, start_grace=180, t
     Με report_ready (λειτουργία «άφησε το MT5 ανοιχτό») το MT5 δεν κλείνει μόνο του.
     Τότε το τεστ θεωρείται τελειωμένο όταν εμφανιστεί η αναφορά και το MT5 μένει ανοιχτό.
     Το holder (λίστα) παίρνει τη διεργασία του MT5 ώστε να περιμένουμε μέχρι να το κλείσει ο χρήστης."""
-    proc = subprocess.Popen([str(terminal_path), f"/config:{ini_path}"],
+    args = [str(terminal_path)]
+    if is_portable_copy(terminal_path):
+        args.append("/portable")
+    args.append(f"/config:{ini_path}")
+    proc = subprocess.Popen(args,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
     if holder is not None:
         holder.append(proc)
@@ -364,3 +373,114 @@ def wait_until_closed(proc, cancel=lambda: False, poll=1.0):
             return False
         time.sleep(poll)
     return True
+
+
+# ---------- Ξεχωριστό (portable) αντίγραφο του MT5 για τα τεστ ----------
+PORTABLE_MARKER = "BacktestStudioCopy.txt"
+_COPY_SKIP_DIRS = {"logs", "tester", "crashes"}
+_DATA_MQL5_PARTS = ("Include", "Libraries", "Indicators", "Presets", "Files", "Scripts", "Images")
+
+
+def is_portable_copy(terminal_path):
+    """True αν ο φάκελος είναι αντίγραφο που έφτιαξε αυτή η εφαρμογή. Ξεκινά με /portable."""
+    try:
+        return (Path(terminal_path).parent / PORTABLE_MARKER).is_file()
+    except OSError:
+        return False
+
+
+def _dir_size(path, skip=lambda p: False):
+    total = 0
+    for root, dirs, files in os.walk(path):
+        dirs[:] = [d for d in dirs if d.lower() != "logs" and not (Path(root) == Path(path) and skip(Path(root) / d))]
+        for f in files:
+            try:
+                total += (Path(root) / f).stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def estimate_copy_size(terminal_path):
+    """Επιστρέφει (bytes χωρίς ιστορικό, bytes ιστορικού bases) για να ενημερωθεί ο χρήστης πριν την αντιγραφή."""
+    install = Path(terminal_path).parent
+    data = find_data_dir(terminal_path)
+    base = _dir_size(install, skip=lambda p: p.name.lower() in _COPY_SKIP_DIRS or p.name.lower() == "bases")
+    hist = 0
+    for root in {install, data} - {None}:
+        b = Path(root) / "bases"
+        if b.is_dir():
+            hist += _dir_size(b)
+    return base, hist
+
+
+def _copy_tree(src, dst, skip_names, log=None, top=True):
+    """Αντιγράφει φάκελο. Τα skip_names ισχύουν μόνο στο πρώτο επίπεδο. Οι φάκελοι logs δεν αντιγράφονται πουθενά."""
+    Path(dst).mkdir(parents=True, exist_ok=True)
+    for entry in os.scandir(src):
+        if entry.is_dir(follow_symlinks=False):
+            low = entry.name.lower()
+            if low == "logs" or (top and low in skip_names):
+                continue
+            _copy_tree(entry.path, Path(dst) / entry.name, skip_names, log, top=False)
+        else:
+            try:
+                shutil.copy2(entry.path, Path(dst) / entry.name)
+            except OSError as e:
+                if log:
+                    log(f"Παραλείπεται {entry.name}: {e}")
+
+
+def create_portable_copy(terminal_path, dest_root, copy_history=False, log=print, cancel=lambda: False):
+    """Φτιάχνει ξεχωριστό portable αντίγραφο του MT5 μέσα στο dest_root.
+    Επιστρέφει τη διαδρομή του terminal64.exe του αντιγράφου.
+    Το αντίγραφο ΔΕΝ παίρνει τα charts του κανονικού MT5, άρα κανένα EA δεν τρέχει live μέσα του."""
+    src_exe = Path(terminal_path)
+    install = src_exe.parent
+    data = find_data_dir(terminal_path)
+    dest = Path(dest_root) / safe_name(install.name + "_BacktestCopy")
+    if dest.exists():
+        raise RuntimeError(f"Υπάρχει ήδη αντίγραφο στο {dest}. Διάλεξέ το από τη λίστα ή σβήσε τον φάκελο.")
+    skip = set(_COPY_SKIP_DIRS)
+    if not copy_history:
+        skip.add("bases")
+    log("Αντιγραφή αρχείων προγράμματος MT5...")
+    # δεν αντιγράφουμε το MQL5\\Experts και τα Profiles\\Charts του εγκατεστημένου MT5
+    try:
+        _copy_tree(install, dest, skip, log)
+    except Exception:
+        shutil.rmtree(dest, ignore_errors=True)
+        raise
+    if cancel():
+        shutil.rmtree(dest, ignore_errors=True)
+        raise RuntimeError("Η αντιγραφή ακυρώθηκε.")
+    if data is not None and _norm(data) != _norm(install):
+        log("Αντιγραφή ρυθμίσεων σύνδεσης και βιβλιοθηκών από το φάκελο δεδομένων...")
+        cfg = Path(data) / "config"
+        if cfg.is_dir():
+            _copy_tree(cfg, dest / "config", {"logs"}, log)
+        for part in _DATA_MQL5_PARTS:
+            sp = Path(data) / "MQL5" / part
+            if sp.is_dir():
+                _copy_tree(sp, dest / "MQL5" / part, set(), log)
+        if copy_history and (Path(data) / "bases").is_dir():
+            log("Αντιγραφή ιστορικού (μπορεί να πάρει λίγη ώρα)...")
+            _copy_tree(Path(data) / "bases", dest / "bases", set(), log)
+    (dest / "MQL5").mkdir(exist_ok=True)
+    # ασφάλεια: κανένα chart ή EA από το κανονικό MT5
+    charts = dest / "MQL5" / "Profiles" / "Charts"
+    if charts.is_dir():
+        shutil.rmtree(charts, ignore_errors=True)
+    (dest / PORTABLE_MARKER).write_text(
+        "Αντίγραφο MT5 που φτιάχτηκε από το MT5 EA Backtest Studio, μόνο για backtest.\n"
+        f"Πηγή: {install}\n", encoding="utf-8")
+    exe = dest / src_exe.name
+    if not exe.is_file():
+        raise RuntimeError("Η αντιγραφή δεν ολοκληρώθηκε σωστά: λείπει το " + src_exe.name)
+    log(f"Το αντίγραφο είναι έτοιμο: {exe}")
+    return str(exe)
+
+
+def open_portable_copy(terminal_path):
+    """Ανοίγει το αντίγραφο κανονικά (για να συνδεθείς μία φορά στον λογαριασμό)."""
+    return subprocess.Popen([str(terminal_path), "/portable"])

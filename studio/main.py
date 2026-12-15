@@ -10,18 +10,19 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDateEdit, QDoubleSpinBox, QFileDialog,
     QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
-    QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox, QTableWidget,
+    QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QTableWidget,
     QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from . import APP_TITLE, VERSION
 from .analysis import render_extra, render_markdown
 from .changelog import CHANGES
-from .config import DEFAULT_RULES, JOBS_DIR, load_config, save_config
+from .config import APP_DIR, DEFAULT_RULES, JOBS_DIR, load_config, save_config
 from .database import add_run, delete_run, get_run, init_db, list_runs, update_run
 from . import mt5
+from . import optimizer as opt
 from .mt5 import find_data_dir, list_symbols, validate_terminal
-from .runner import analyze_existing, run_job
+from .runner import analyze_existing, run_job, run_optimization
 
 TIMEFRAMES = ["M1", "M2", "M3", "M4", "M5", "M6", "M10", "M12", "M15", "M20", "M30",
               "H1", "H2", "H3", "H4", "H6", "H8", "H12", "D1", "W1", "MN1"]
@@ -94,6 +95,49 @@ def fit_columns(table, stretch_col=None, max_width=380, pad=34):
     hdr.setStretchLastSection(stretch_col is None or stretch_col == n - 1)
 
 
+class CopyWorker(QThread):
+    message = Signal(str)
+    done = Signal(str, str)     # διαδρομή αντιγράφου, μήνυμα σφάλματος
+
+    def __init__(self, terminal, history):
+        super().__init__()
+        self.terminal = terminal
+        self.history = history
+        self._cancel = False
+
+    def cancel(self):
+        self._cancel = True
+
+    def run(self):
+        try:
+            exe = mt5.create_portable_copy(self.terminal, APP_DIR / "mt5_copies", self.history,
+                                           log=self.message.emit, cancel=lambda: self._cancel)
+            self.done.emit(exe, "")
+        except Exception as e:
+            self.done.emit("", str(e))
+
+
+class OptWorker(QThread):
+    message = Signal(str)
+    done = Signal(object)
+
+    def __init__(self, job):
+        super().__init__()
+        self.job = job
+        self._cancel = False
+
+    def cancel(self):
+        self._cancel = True
+
+    def run(self):
+        try:
+            res = run_optimization(self.job, cancel=lambda: self._cancel, log=self.message.emit)
+        except Exception as e:
+            res = {"status": "Σφάλμα", "log": str(e), "passes": [], "info": {}, "xml_path": "",
+                   "ea_style": self.job.get("ea_style", 0), "job_dir": ""}
+        self.done.emit(res)
+
+
 class QueueWorker(QThread):
     status = Signal(int, str)
     message = Signal(str)
@@ -140,6 +184,11 @@ class MainWindow(QMainWindow):
         self.resize(1180, 820)
         self.cfg = load_config()
         self.worker = None
+        self.opt_worker = None
+        self.opt_passes = []
+        self.opt_ranked = []
+        self.opt_ranges = []
+        self.oos_dir = None
         init_db()
         self.setStyleSheet("""
             QMainWindow, QWidget { background:#101923; color:#e7edf5; font-size:13px; }
@@ -181,6 +230,7 @@ class MainWindow(QMainWindow):
         root.addWidget(self.tabs)
         self._build_queue_tab()
         self._build_results_tab()
+        self._build_optimizer_tab()
         self._build_terminals_tab()
         self._build_rules_tab()
         self._build_changelog_tab()
@@ -294,7 +344,8 @@ class MainWindow(QMainWindow):
         bottom.addWidget(self.stop_btn)
         bottom.addStretch()
         layout.addLayout(bottom)
-        note = QLabel("Κλείσε το MT5 πριν την εκκίνηση. Η εφαρμογή το ανοίγει μόνη της για κάθε τεστ και το κλείνει στο τέλος. "
+        note = QLabel("Αν τρέχεις τεστ στο κανονικό σου MT5, κλείσε το πριν την εκκίνηση. Η εφαρμογή το ανοίγει μόνη της και το κλείνει στο τέλος. "
+                      "Για να μένει το κανονικό MT5 ανοιχτό, φτιάξε αντίγραφο για τεστ στην καρτέλα MT5 Terminals και διάλεξε το αντίγραφο εδώ. "
                       "Το MT5 πρέπει να έχει ήδη συνδεθεί στον λογαριασμό σου μία φορά.")
         note.setWordWrap(True)
         note.setStyleSheet("color:#9aabba;")
@@ -354,7 +405,15 @@ class MainWindow(QMainWindow):
                 out.append((str(y), a.isoformat(), b.isoformat()))
         return out
 
+    def _busy(self):
+        if self.worker or self.opt_worker:
+            QMessageBox.information(self, "Τρέχει ήδη κάτι", "Περίμενε να τελειώσει το τρέχον τεστ ή optimization, ή πάτα Στοπ.")
+            return True
+        return False
+
     def start_queue(self):
+        if self._busy():
+            return
         terminal = self.terminal_combo.currentData()
         if not terminal:
             QMessageBox.warning(self, "Χωρίς MT5", "Πρόσθεσε πρώτα ένα MT5 από την καρτέλα MT5 Terminals.")
@@ -659,6 +718,386 @@ class MainWindow(QMainWindow):
             self.log.appendPlainText(f"Αποθηκεύτηκε: {p}")
 
     # ---------- Καρτέλα: MT5 Terminals ----------
+    # ---------- Καρτέλα: Optimizer ----------
+    def _build_optimizer_tab(self):
+        w = QWidget()
+        layout = QVBoxLayout(w)
+        intro = QLabel("Το MT5 δοκιμάζει πολλούς συνδυασμούς παραμέτρων στην περίοδο Α. Η εφαρμογή κρατά τους καλύτερους "
+                       "και τους ελέγχει μετά στην περίοδο Β, που το optimization δεν την είδε ποτέ (out of sample). "
+                       "Οι ρυθμίσεις συμβόλου, timeframe, κεφαλαίου και ημερομηνιών έρχονται από την καρτέλα Νέα δοκιμή.")
+        intro.setWordWrap(True)
+        intro.setStyleSheet("color:#9aabba;")
+        layout.addWidget(intro)
+
+        group = QGroupBox("Ρυθμίσεις optimization")
+        form = QFormLayout(group)
+        self.opt_ea = QLineEdit()
+        self.opt_ea.setPlaceholderText("Διάλεξε το EA (.ex5 ή .mq5)")
+        b1 = QPushButton("Διάλεξε EA")
+        b1.setObjectName("secondary")
+        b1.clicked.connect(self.opt_pick_ea)
+        r1 = QHBoxLayout()
+        r1.addWidget(self.opt_ea)
+        r1.addWidget(b1)
+        w1 = QWidget()
+        w1.setLayout(r1)
+        self.opt_set = QLineEdit()
+        self.opt_set.setPlaceholderText("Αρχείο .set που έχει τικ στο Optimization και εύρη (Start, Step, Stop)")
+        self.opt_set.setReadOnly(True)
+        b2 = QPushButton("Διάλεξε .set")
+        b2.setObjectName("secondary")
+        b2.clicked.connect(self.opt_pick_set)
+        r2 = QHBoxLayout()
+        r2.addWidget(self.opt_set)
+        r2.addWidget(b2)
+        w2 = QWidget()
+        w2.setLayout(r2)
+        form.addRow("EA", w1)
+        form.addRow("Αρχείο .set με εύρη", w2)
+        self.opt_summary = QLabel("")
+        self.opt_summary.setWordWrap(True)
+        form.addRow("", self.opt_summary)
+        self.range_table = QTableWidget(0, 6)
+        self.range_table.setHorizontalHeaderLabels(["Παράμετρος", "Τιμή", "Από", "Βήμα", "Έως", "Βελτιστοποίηση"])
+        style_table(self.range_table, row_height=26)
+        self.range_table.setFixedHeight(140)
+        self.range_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        form.addRow("", self.range_table)
+
+        self.opt_split = QDateEdit()
+        self.opt_split.setCalendarPopup(True)
+        self.opt_split.setDisplayFormat("yyyy-MM-dd")
+        sbtn = QPushButton("Πρότεινε ημερομηνία")
+        sbtn.setObjectName("secondary")
+        sbtn.setToolTip("Αν η περίοδος περνά σε νέο έτος, ο έλεγχος ξεκινά την 1η Ιανουαρίου του τελευταίου έτους. "
+                        "Αλλιώς κρατά το πρώτο 70% για optimization.")
+        sbtn.clicked.connect(self.opt_suggest_split)
+        self.opt_split.dateChanged.connect(lambda _d: self.opt_update_periods())
+        self.date_from.dateChanged.connect(lambda _d: self.opt_update_periods())
+        self.date_to.dateChanged.connect(lambda _d: self.opt_update_periods())
+        r3 = QHBoxLayout()
+        r3.addWidget(self.opt_split)
+        r3.addWidget(sbtn)
+        r3.addStretch()
+        w3 = QWidget()
+        w3.setLayout(r3)
+        form.addRow("Ο έλεγχος (περίοδος Β) ξεκινά", w3)
+        self.opt_periods = QLabel("")
+        self.opt_periods.setWordWrap(True)
+        form.addRow("", self.opt_periods)
+
+        self.opt_mode = QComboBox()
+        self.opt_mode.addItem("Genetic (γρήγορο, προτείνεται)", 2)
+        self.opt_mode.addItem("Πλήρες (δοκιμάζει όλους τους συνδυασμούς)", 1)
+        self.opt_rank = QComboBox()
+        self.opt_rank.addItem("NLF: φίλτρα κανόνων και κέρδος ÷ drawdown", "nlf")
+        self.opt_rank.addItem("Μόνο κέρδος", "profit")
+        self.opt_rank.currentIndexChanged.connect(lambda _i: self.opt_rerank())
+        self.opt_top = QSpinBox()
+        self.opt_top.setRange(1, 20)
+        self.opt_top.setValue(5)
+        self.opt_top.valueChanged.connect(lambda _v: self.opt_rerank())
+        form.addRow("Τρόπος", self.opt_mode)
+        form.addRow("Κατάταξη", self.opt_rank)
+        form.addRow("Πόσους να ελέγξω στο out of sample", self.opt_top)
+        layout.addWidget(group)
+
+        bar = QHBoxLayout()
+        self.opt_start_btn = QPushButton("▶  Ξεκίνα optimization")
+        self.opt_start_btn.clicked.connect(self.opt_start)
+        self.opt_stop_btn = QPushButton("■  Στοπ")
+        self.opt_stop_btn.setObjectName("secondary")
+        self.opt_stop_btn.setEnabled(False)
+        self.opt_stop_btn.clicked.connect(self.opt_stop)
+        self.opt_import_btn = QPushButton("Εισαγωγή αποτελεσμάτων .xml")
+        self.opt_import_btn.setObjectName("secondary")
+        self.opt_import_btn.setToolTip("Αν το MT5 δεν έγραψε μόνο του το αρχείο, εξήγαγέ το από το MT5 "
+                                       "(Optimization Results, δεξί κλικ, Export to XML) και διάλεξέ το εδώ.")
+        self.opt_import_btn.clicked.connect(self.opt_import)
+        self.opt_oos_btn = QPushButton("Έλεγξε τους καλύτερους στο out of sample")
+        self.opt_oos_btn.setEnabled(False)
+        self.opt_oos_btn.clicked.connect(self.opt_run_oos)
+        for b in (self.opt_start_btn, self.opt_stop_btn, self.opt_import_btn, self.opt_oos_btn):
+            bar.addWidget(b)
+        bar.addStretch()
+        layout.addLayout(bar)
+
+        self.opt_table = QTableWidget(0, 8)
+        self.opt_table.setHorizontalHeaderLabels(["#", "Κέρδος", "Profit factor", "DD %", "Συναλλαγές", "Παράμετροι", "Βαθμός", "Έλεγχος Β"])
+        style_table(self.opt_table)
+        self.opt_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.opt_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.opt_table.setTextElideMode(Qt.ElideMiddle)
+        self.opt_table.setMinimumHeight(240)
+        layout.addWidget(self.opt_table)
+        self.opt_status = QLabel("Δεν υπάρχουν αποτελέσματα ακόμα.")
+        self.opt_status.setWordWrap(True)
+        self.opt_status.setStyleSheet("color:#9aabba;")
+        layout.addWidget(self.opt_status)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        scroll.setWidget(w)
+        self.tabs.addTab(scroll, "Optimizer")
+        self.opt_suggest_split()
+
+    def opt_pick_ea(self):
+        p, _ = QFileDialog.getOpenFileName(self, "Διάλεξε EA", "", "MT5 Expert Advisors (*.ex5 *.mq5)")
+        if p:
+            self.opt_ea.setText(p)
+
+    def opt_pick_set(self):
+        p, _ = QFileDialog.getOpenFileName(self, "Διάλεξε αρχείο .set", "", "Set files (*.set)")
+        if p:
+            self.opt_load_set(p)
+
+    def opt_load_set(self, path):
+        try:
+            ranges = opt.parse_set_ranges(path)
+        except Exception as e:
+            QMessageBox.warning(self, "Αρχείο .set", f"Δεν μπόρεσα να διαβάσω το αρχείο: {e}")
+            return
+        self.opt_set.setText(str(path))
+        self.opt_ranges = ranges
+        self.range_table.setRowCount(0)
+        for r in ranges:
+            i = self.range_table.rowCount()
+            self.range_table.insertRow(i)
+            vals = [r["name"], r.get("value", ""), r.get("start", "") if r["optimize"] else "",
+                    r.get("step", "") if r["optimize"] else "", r.get("stop", "") if r["optimize"] else "",
+                    "ναι" if r["optimize"] else "όχι"]
+            for c, v in enumerate(vals):
+                self.range_table.setItem(i, c, QTableWidgetItem(str(v)))
+        self.range_table.resizeColumnsToContents()
+        n = opt.count_combinations(ranges)
+        k = sum(1 for r in ranges if r["optimize"])
+        if n is None:
+            self.opt_summary.setText(f"{k} παράμετροι προς βελτιστοποίηση. Δεν μπόρεσα να μετρήσω τους συνδυασμούς, έλεγξε τα εύρη στο .set.")
+            self.opt_summary.setStyleSheet("color:#f2c94c;")
+        elif k == 0:
+            self.opt_summary.setText("Καμία παράμετρος δεν έχει τικ στο Optimization. Άνοιξε το .set στο MT5, βάλε τικ και εύρη, και σώσε το ξανά.")
+            self.opt_summary.setStyleSheet("color:#eb5757;")
+        else:
+            warn = " Πάρα πολλοί συνδυασμοί για πλήρες optimization, χρησιμοποίησε Genetic." if n > 200000 else ""
+            self.opt_summary.setText(f"{k} παράμετροι προς βελτιστοποίηση, {n:,} συνδυασμοί συνολικά.{warn}".replace(",", "."))
+            self.opt_summary.setStyleSheet("color:#79d3c3;")
+
+    def opt_suggest_split(self):
+        d0 = self.date_from.date().toPython()
+        d1 = self.date_to.date().toPython()
+        if d1 > d0:
+            d = opt.default_split(d0, d1)
+            self.opt_split.setDate(QDate(d.year, d.month, d.day))
+        self.opt_update_periods()
+
+    def opt_periods_value(self):
+        d0 = self.date_from.date().toPython()
+        d1 = self.date_to.date().toPython()
+        sp = self.opt_split.date().toPython()
+        return opt.split_periods(d0, d1, sp)
+
+    def opt_update_periods(self):
+        try:
+            a, b = self.opt_periods_value()
+        except ValueError as e:
+            self.opt_periods.setText(str(e))
+            self.opt_periods.setStyleSheet("color:#eb5757;")
+            return
+        da, db = (a[1] - a[0]).days, (b[1] - b[0]).days
+        self.opt_periods.setText(f"Περίοδος Α (optimization): {a[0]} έως {a[1]} ({da} ημέρες).   "
+                                 f"Περίοδος Β (έλεγχος): {b[0]} έως {b[1]} ({db} ημέρες).")
+        warn = da < 120 or db < 45
+        self.opt_periods.setStyleSheet("color:#f2c94c;" if warn else "color:#79d3c3;")
+        if warn:
+            self.opt_periods.setText(self.opt_periods.text() + "  Πολύ μικρή περίοδος. Τα αποτελέσματα θα είναι αναξιόπιστα.")
+
+    def _opt_min_trades(self, a, d0, d1):
+        total = max((d1 - d0).days, 1)
+        return max(20, round(float(self.cfg["rules"].get("min_trades", 200)) * (a[1] - a[0]).days / total))
+
+    def opt_start(self):
+        if self._busy():
+            return
+        terminal = self.terminal_combo.currentData()
+        if not terminal:
+            QMessageBox.warning(self, "Χωρίς MT5", "Πρόσθεσε πρώτα ένα MT5 από την καρτέλα MT5 Terminals.")
+            return
+        ea = self.opt_ea.text().strip()
+        if not ea or not Path(ea).is_file():
+            QMessageBox.warning(self, "EA", "Διάλεξε ένα EA.")
+            return
+        setf = self.opt_set.text().strip()
+        if not setf or not Path(setf).is_file() or not any(r["optimize"] for r in self.opt_ranges):
+            QMessageBox.warning(self, "Αρχείο .set", "Διάλεξε αρχείο .set που έχει παραμέτρους με τικ στο Optimization.")
+            return
+        try:
+            a, b = self.opt_periods_value()
+        except ValueError as e:
+            QMessageBox.warning(self, "Ημερομηνίες", str(e))
+            return
+        s = self._settings()
+        if not s["symbol"]:
+            QMessageBox.warning(self, "Σύμβολο", "Γράψε το σύμβολο στην καρτέλα Νέα δοκιμή.")
+            return
+        self.cfg["settings"] = s
+        self.cfg["selected_terminal"] = terminal
+        save_config(self.cfg)
+        crit = opt.CRITERION_RECOVERY if self.opt_rank.currentData() == "nlf" else opt.CRITERION_BALANCE_MAX
+        so = dict(s, date_from=a[0].isoformat(), date_to=a[1].isoformat(), optimization=self.opt_mode.currentData(),
+                  criterion=crit)
+        job = {"terminal": terminal, "ea": ea, "set_file": setf, "settings": so, "rules": self.cfg["rules"],
+               "ea_style": self.cfg.get("ea_style", 0)}
+        self.opt_worker = OptWorker(job)
+        self.opt_worker.message.connect(lambda m: self.log.appendPlainText(m))
+        self.opt_worker.done.connect(self.opt_done)
+        self.opt_worker.finished.connect(self._opt_cleanup)
+        self.opt_start_btn.setEnabled(False)
+        self.opt_stop_btn.setEnabled(True)
+        self.opt_status.setText("Το optimization τρέχει στο MT5. Μπορεί να πάρει ώρες. Μην το κλείσεις.")
+        self.log.appendPlainText(f"Ξεκίνησε optimization στην περίοδο Α ({a[0]} έως {a[1]}).")
+        self.opt_worker.start()
+
+    def opt_stop(self):
+        if self.opt_worker:
+            self.opt_worker.cancel()
+            self.log.appendPlainText("Στοπ ζητήθηκε για το optimization.")
+
+    def _opt_cleanup(self):
+        self.opt_worker = None
+        self.opt_start_btn.setEnabled(True)
+        self.opt_stop_btn.setEnabled(False)
+
+    def opt_done(self, res):
+        if res.get("ea_style") is not None and res["status"] == "Ολοκληρώθηκε" and res["ea_style"] != self.cfg.get("ea_style"):
+            self.cfg["ea_style"] = res["ea_style"]
+            save_config(self.cfg)
+        if res["status"] != "Ολοκληρώθηκε":
+            self.opt_status.setText(f"{res['status']}. {res.get('log', '')}")
+            self.log.appendPlainText(f"Optimization: {res['status']}\n{res.get('log', '')}")
+            return
+        self.opt_set_passes(res["passes"], res.get("info", {}))
+        self.log.appendPlainText(f"Optimization τελείωσε. {len(res['passes'])} περάσματα.")
+
+    def opt_import(self):
+        p, _ = QFileDialog.getOpenFileName(self, "Διάλεξε το XML του optimization", "", "XML (*.xml)")
+        if not p:
+            return
+        try:
+            passes, info = opt.parse_opt_xml(p)
+        except Exception as e:
+            QMessageBox.warning(self, "Αρχείο XML", str(e))
+            return
+        self.opt_set_passes(passes, info)
+
+    def opt_set_passes(self, passes, info):
+        self.opt_passes = passes
+        self.opt_col_info = info
+        self.opt_rerank()
+
+    def opt_rerank(self):
+        if not self.opt_passes:
+            return
+        try:
+            a, _b = self.opt_periods_value()
+        except ValueError:
+            return
+        d0 = self.date_from.date().toPython()
+        d1 = self.date_to.date().toPython()
+        mode = self.opt_rank.currentData()
+        ranked, info = opt.rank_passes(self.opt_passes, self.cfg["rules"], mode, self._opt_min_trades(a, d0, d1), self.opt_top.value())
+        self.opt_ranked = ranked[: self.opt_top.value()]
+        self.opt_table.setRowCount(0)
+        for k, p in enumerate(self.opt_ranked):
+            i = self.opt_table.rowCount()
+            self.opt_table.insertRow(i)
+            params = ", ".join(f"{n}={v}" for n, v in p["params"].items())
+            vals = [str(k + 1), f"{p['profit']:.2f}", "" if p["pf"] is None else f"{p['pf']:.2f}",
+                    "" if p["dd_pct"] is None else f"{p['dd_pct']:.2f}", str(p["trades"]), params,
+                    f"{p['score']:.1f}" if "score" in p else "", ""]
+            for c, v in enumerate(vals):
+                it = QTableWidgetItem(v)
+                if c in (0, 1, 2, 3, 4, 6):
+                    it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                self.opt_table.setItem(i, c, it)
+        fit_columns(self.opt_table, stretch_col=5)
+        if mode == "nlf":
+            self.opt_status.setText(f"{info['total']} περάσματα συνολικά. {info['kept']} περνούν τα φίλτρα: κέρδος πάνω από 0, "
+                                    f"profit factor τουλάχιστον {info['min_pf']}, τουλάχιστον {info['min_trades']} συναλλαγές στην περίοδο Α, "
+                                    f"drawdown έως {info['max_dd']:.0f}%. Δείχνω τους {len(self.opt_ranked)} καλύτερους.")
+        else:
+            self.opt_status.setText(f"{info['total']} περάσματα συνολικά. Κατάταξη μόνο με κέρδος, χωρίς φίλτρα. "
+                                    "Αυτά τα αποτελέσματα συχνά κάνουν overfitting, δηλαδή ταιριάζουν στο παρελθόν και όχι στο μέλλον.")
+        self.opt_oos_btn.setEnabled(bool(self.opt_ranked))
+        if not self.opt_ranked:
+            self.opt_status.setText(self.opt_status.text() + " Κανένα πέρασμα δεν περνά τα φίλτρα. Δοκίμασε κατάταξη «Μόνο κέρδος» ή άλλα εύρη.")
+
+    def opt_run_oos(self):
+        if self._busy() or not self.opt_ranked:
+            return
+        terminal = self.terminal_combo.currentData()
+        ea = self.opt_ea.text().strip()
+        setf = self.opt_set.text().strip()
+        if not terminal or not ea or not Path(ea).is_file() or not Path(setf).is_file():
+            QMessageBox.warning(self, "Λείπουν στοιχεία", "Χρειάζονται MT5, EA και το αρχικό .set.")
+            return
+        try:
+            a, b = self.opt_periods_value()
+        except ValueError as e:
+            QMessageBox.warning(self, "Ημερομηνίες", str(e))
+            return
+        s = self._settings()
+        s["keep_open"] = False
+        tinfo = next((t for t in self.cfg["terminals"] if t["path"] == terminal), {"name": ""})
+        out_dir = JOBS_DIR / f"OOS_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        self.oos_dir = out_dir
+        items = []
+        for k, p in enumerate(self.opt_ranked):
+            cand = out_dir / f"candidate_{k + 1}.set"
+            opt.build_candidate_set(setf, p["params"], cand, note=f"pass {p.get('pass')} από optimization")
+            run_id = add_run({
+                "created_at": datetime.now().isoformat(timespec="seconds"),
+                "terminal_name": tinfo["name"], "terminal_path": terminal,
+                "ea_name": f"{Path(ea).name} [OOS #{k + 1}]",
+                "symbol": s["symbol"], "timeframe": s["timeframe"], "date_from": b[0].isoformat(),
+                "date_to": b[1].isoformat(), "status": "Στην ουρά"})
+            items.append((k, run_id, ea, str(cand), dict(s, date_from=b[0].isoformat(), date_to=b[1].isoformat()), f"OOS #{k + 1}"))
+        base = {"terminal": terminal, "settings": s, "rules": self.cfg["rules"], "ea_style": self.cfg.get("ea_style", 0)}
+        self.worker = QueueWorker(items, base)
+        self.worker.status.connect(lambda r, t: self.opt_table.item(r, 7).setText(t) if self.opt_table.item(r, 7) else None)
+        self.worker.message.connect(lambda m: self.log.appendPlainText(m))
+        self.worker.job_finished.connect(self.on_oos_finished)
+        self.worker.all_done.connect(self.on_oos_done)
+        self.worker.finished.connect(self._worker_cleanup)
+        self.opt_oos_btn.setEnabled(False)
+        self.start_btn.setEnabled(False)
+        self.stop_btn.setEnabled(True)
+        self.opt_status.setText(f"Τρέχει ο έλεγχος στην περίοδο Β ({b[0]} έως {b[1]}) για {len(items)} συνδυασμούς.")
+        self.log.appendPlainText(f"Ξεκίνησε ο έλεγχος out of sample με {len(items)} τεστ.")
+        self.worker.start()
+
+    def on_oos_finished(self, row, run_id, result):
+        update_run(run_id, status=result["status"], report_path=result.get("report_path", ""),
+                   ini_path=result.get("ini_path", ""), log=result.get("log", ""),
+                   verdict=result.get("verdict", ""),
+                   metrics_json=json.dumps(result["metrics"], ensure_ascii=False) if result.get("metrics") else "")
+        it = self.opt_table.item(row, 7)
+        if it:
+            it.setText(result["status"] + (f" · {result['verdict']}" if result.get("verdict") else ""))
+            col = VERDICT_COLORS.get(result.get("verdict", ""))
+            if col:
+                it.setForeground(QColor(col))
+        if result["status"] != "Ολοκληρώθηκε" and result.get("log"):
+            self.log.appendPlainText(f"OOS #{row + 1}: {result['status']}\n{result['log']}")
+        self.refresh_results()
+
+    def on_oos_done(self):
+        self.stop_btn.setEnabled(False)
+        self.opt_oos_btn.setEnabled(bool(self.opt_ranked))
+        self.opt_status.setText("Ο έλεγχος τελείωσε. Ένας συνδυασμός αξίζει μόνο αν περνά και στην περίοδο Β. "
+                                "Δες όλες τις λεπτομέρειες στην καρτέλα Αποτελέσματα.")
+        self.log.appendPlainText("Ο έλεγχος out of sample τελείωσε. Δες την καρτέλα Αποτελέσματα.")
+
     def _build_terminals_tab(self):
         w = QWidget()
         layout = QVBoxLayout(w)
@@ -670,6 +1109,16 @@ class MainWindow(QMainWindow):
         rem.clicked.connect(self.remove_terminal)
         top.addWidget(add)
         top.addWidget(rem)
+        self.copy_btn = QPushButton("Φτιάξε αντίγραφο για τεστ")
+        self.copy_btn.setToolTip("Φτιάχνει ξεχωριστό αντίγραφο του επιλεγμένου MT5, μόνο για backtest. "
+                                 "Έτσι το κανονικό σου MT5 μπορεί να μένει ανοιχτό και να τρέχει live.")
+        self.copy_btn.clicked.connect(self.make_copy)
+        self.open_copy_btn = QPushButton("Άνοιγμα αντιγράφου (σύνδεση)")
+        self.open_copy_btn.setObjectName("secondary")
+        self.open_copy_btn.setToolTip("Ανοίγει το αντίγραφο ώστε να συνδεθείς στον λογαριασμό σου μία φορά. Μετά κλείστο.")
+        self.open_copy_btn.clicked.connect(self.open_copy)
+        top.addWidget(self.copy_btn)
+        top.addWidget(self.open_copy_btn)
         top.addStretch()
         layout.addLayout(top)
         self.terminal_table = QTableWidget(0, 4)
@@ -705,6 +1154,74 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Φάκελος δεδομένων",
                                 "Δεν βρέθηκε ο φάκελος δεδομένων αυτού του MT5. Άνοιξε το MT5 μία φορά κανονικά και πρόσθεσέ το ξανά.")
 
+    def _selected_terminal_row(self):
+        r = self.terminal_table.currentRow()
+        if r < 0 or self.terminal_table.item(r, 1) is None:
+            return None
+        return self.terminal_table.item(r, 0).text(), self.terminal_table.item(r, 1).text()
+
+    def make_copy(self):
+        sel = self._selected_terminal_row()
+        if not sel:
+            QMessageBox.information(self, "Επιλογή", "Διάλεξε πρώτα από τη λίστα το MT5 που θες να αντιγράψεις.")
+            return
+        name, path = sel
+        if getattr(self, "copy_worker", None):
+            QMessageBox.information(self, "Αντιγραφή", "Μια αντιγραφή τρέχει ήδη.")
+            return
+        if mt5.is_portable_copy(path):
+            QMessageBox.information(self, "Αντίγραφο", "Αυτό είναι ήδη αντίγραφο για τεστ. Διάλεξε το κανονικό MT5.")
+            return
+        if not validate_terminal(path) or find_data_dir(path) is None:
+            QMessageBox.warning(self, "MT5", "Δεν βρέθηκε το MT5 ή ο φάκελος δεδομένων του.")
+            return
+        base, hist = mt5.estimate_copy_size(path)
+        gb = lambda b: f"{b / 1024 ** 3:.1f} GB" if b >= 1024 ** 3 else f"{b / 1024 ** 2:.0f} MB"
+        box = QMessageBox(self)
+        box.setWindowTitle("Αντίγραφο MT5 για τεστ")
+        box.setText(f"Θα φτιαχτεί ξεχωριστό αντίγραφο του «{name}» (περίπου {gb(base)}), μόνο για backtest.\n\n"
+                    f"Να αντιγραφεί και το ιστορικό τιμών (περίπου {gb(hist)});\n"
+                    "Ναι: το πρώτο τεστ ξεκινά πιο γρήγορα, αλλά η αντιγραφή παίρνει περισσότερο χρόνο και χώρο.\n"
+                    "Όχι: το αντίγραφο θα κατεβάσει μόνο του το ιστορικό στο πρώτο τεστ.")
+        box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No | QMessageBox.StandardButton.Cancel)
+        ans = box.exec()
+        if ans == QMessageBox.StandardButton.Cancel:
+            return
+        self.copy_name = name
+        self.copy_btn.setEnabled(False)
+        self.copy_worker = CopyWorker(path, ans == QMessageBox.StandardButton.Yes)
+        self.copy_worker.message.connect(lambda m: self.log.appendPlainText(m))
+        self.copy_worker.done.connect(self._copy_done)
+        self.copy_worker.finished.connect(lambda: setattr(self, "copy_worker", None))
+        self.copy_worker.start()
+
+    def _copy_done(self, exe, err):
+        self.copy_btn.setEnabled(True)
+        if err:
+            self.log.appendPlainText("Η αντιγραφή απέτυχε: " + err)
+            QMessageBox.warning(self, "Αντιγραφή", "Η αντιγραφή απέτυχε:\n" + err)
+            return
+        self.cfg["terminals"].append({"name": f"{self.copy_name} (αντίγραφο τεστ)", "path": exe})
+        save_config(self.cfg)
+        self.refresh_terminals()
+        QMessageBox.information(
+            self, "Το αντίγραφο είναι έτοιμο",
+            "Το αντίγραφο προστέθηκε στη λίστα.\n\n"
+            "Επόμενο βήμα: διάλεξέ το στη λίστα και πάτα «Άνοιγμα αντιγράφου (σύνδεση)». "
+            "Αν δεν είσαι ήδη συνδεδεμένος, συνδέσου στον λογαριασμό σου. Μετά κλείσε το αντίγραφο.\n"
+            "Από εκεί και πέρα διάλεξε το αντίγραφο στη «Νέα δοκιμή». Το κανονικό MT5 μπορεί να μένει ανοιχτό.")
+
+    def open_copy(self):
+        sel = self._selected_terminal_row()
+        if not sel or not mt5.is_portable_copy(sel[1]):
+            QMessageBox.information(self, "Επιλογή", "Διάλεξε πρώτα από τη λίστα ένα αντίγραφο για τεστ.")
+            return
+        if mt5.terminal_running(sel[1]):
+            QMessageBox.information(self, "Ανοιχτό", "Το αντίγραφο είναι ήδη ανοιχτό.")
+            return
+        mt5.open_portable_copy(sel[1])
+        self.log.appendPlainText("Άνοιξε το αντίγραφο MT5. Συνδέσου στον λογαριασμό σου και μετά κλείστο.")
+
     def remove_terminal(self):
         r = self.terminal_table.currentRow()
         if r < 0:
@@ -724,6 +1241,8 @@ class MainWindow(QMainWindow):
             r = self.terminal_table.rowCount()
             self.terminal_table.insertRow(r)
             status = "Έτοιμο" if ok and data else ("Δεν βρέθηκε φάκελος δεδομένων" if ok else "Λείπει το αρχείο")
+            if ok and data and mt5.is_portable_copy(t["path"]):
+                status = "Έτοιμο · αντίγραφο μόνο για τεστ"
             for c, v in enumerate([t["name"], t["path"], str(data or ""), status]):
                 self.terminal_table.setItem(r, c, QTableWidgetItem(v))
         fit_columns(self.terminal_table, stretch_col=3, max_width=480)
