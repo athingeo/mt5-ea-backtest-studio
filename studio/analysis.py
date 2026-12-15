@@ -302,7 +302,7 @@ def evaluate(m, rules):
     else:
         add("Συνολικό όριο ζημιάς", "WARN",
             f"Με static όριο περνά: {static_text} Με trailing όριο (ακολουθεί την κορυφή) παραβιάζεται: {trail_text} "
-            "Η NLF έχει αντικρουόμενες πληροφορίες: ρώτα την υποστήριξη ποιο ισχύει.")
+            "Το FAQ της NLF (Instant Flex) γράφει ότι το συνολικό όριο είναι static.")
 
     # 4. Κίνδυνος ανά trade
     if m["worst_trade_pct"] > rules["risk_per_trade_pct"]:
