@@ -928,6 +928,11 @@ class MainWindow(QMainWindow):
         self.opt_periods.setWordWrap(True)
         form.addRow("", self.opt_periods)
 
+        self.opt_keep = QCheckBox("Άφησε το MT5 ανοιχτό όταν τελειώσει (προτείνεται)")
+        self.opt_keep.setChecked(True)
+        self.opt_keep.setToolTip("Το MT5 συχνά γράφει άδειο αρχείο αποτελεσμάτων όταν το optimization ξεκινά από εξωτερικό πρόγραμμα. "
+                                 "Αν μείνει ανοιχτό, εξάγεις τα αποτελέσματα με το χέρι (Export to XML) και τα φορτώνεις εδώ.")
+        form.addRow("", self.opt_keep)
         self.opt_mode = QComboBox()
         self.opt_mode.addItem("Genetic (γρήγορο, προτείνεται)", 2)
         self.opt_mode.addItem("Πλήρες (δοκιμάζει όλους τους συνδυασμούς)", 1)
@@ -1117,7 +1122,7 @@ class MainWindow(QMainWindow):
         so = dict(s, date_from=a[0].isoformat(), date_to=a[1].isoformat(), optimization=self.opt_mode.currentData(),
                   criterion=crit)
         job = {"terminal": terminal, "ea": ea, "set_file": setf, "settings": so, "rules": self.cfg["rules"],
-               "ea_style": self.cfg.get("ea_style", 0)}
+               "ea_style": self.cfg.get("ea_style", 0), "keep_open": self.opt_keep.isChecked()}
         self.opt_worker = OptWorker(job)
         self.opt_worker.message.connect(lambda m: self.log.appendPlainText(m))
         self.opt_worker.done.connect(self.opt_done)
@@ -1145,6 +1150,8 @@ class MainWindow(QMainWindow):
         if res["status"] != "Ολοκληρώθηκε":
             self.opt_status.setText(f"{res['status']}. {res.get('log', '')}")
             self.log.appendPlainText(f"Optimization: {res['status']}\n{res.get('log', '')}")
+            if res["status"] == "Χρειάζεται εξαγωγή":
+                QMessageBox.information(self, "Εξαγωγή αποτελεσμάτων", res.get("log", ""))
             return
         self.opt_set_passes(res["passes"], res.get("info", {}))
         self.log.appendPlainText(f"Optimization τελείωσε. {len(res['passes'])} περάσματα.")

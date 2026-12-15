@@ -15,6 +15,10 @@ CRITERION_RECOVERY = 4
 DD_FACTOR = 2.0     # φίλτρο κατάταξης NLF: drawdown από την κορυφή έως 2 φορές το όριο (το static όριο μετριέται από το αρχικό κεφάλαιο)
 
 
+class EmptyResults(ValueError):
+    """Το XML έχει μόνο επικεφαλίδες. Το MT5 το γράφει έτσι όταν το optimization ξεκινά από γραμμή εντολών."""
+
+
 def _to_float(text):
     if text is None:
         return None
@@ -156,7 +160,7 @@ def parse_opt_xml(path):
     """Επιστρέφει (passes, info). Κάθε pass: dict με pass, result, profit, pf, recovery, dd_pct, trades, params (dict)."""
     rows = [r for r in read_xml_rows(path) if any(c for c in r)]
     if len(rows) < 2:
-        raise ValueError("Το αρχείο δεν έχει αποτελέσματα optimization.")
+        raise EmptyResults("Το αρχείο δεν έχει αποτελέσματα optimization.")
     headers = rows[0]
     if len(headers) < 11:
         raise ValueError("Το αρχείο δεν μοιάζει με αποτελέσματα optimization του MT5 (λείπουν στήλες).")

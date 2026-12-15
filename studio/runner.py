@@ -8,7 +8,7 @@ from . import mt5
 from .analysis import analyze
 from .config import JOBS_DIR
 from .report import parse_report
-from .optimizer import parse_opt_xml
+from .optimizer import EmptyResults, parse_opt_xml
 
 
 def run_job(job, cancel=lambda: False, log=print):
@@ -164,18 +164,24 @@ def run_optimization(job, cancel=lambda: False, log=print):
     xml = None
     new_log = ""
     outcome = ""
+    keep_open = bool(job.get("keep_open", True))
     for idx in order:
         expert_value = mt5.EA_STYLES[idx].format(rel=rel)
         ini_text = mt5.make_tester_ini(expert_value, s["symbol"], s["timeframe"], s["date_from"], s["date_to"],
                                        f"{float(s['deposit']):.2f}", s["currency"], s["leverage"], s["model"],
-                                       tag, set_name, optimization=s.get("optimization", 2),
+                                       tag, set_name, keep_open=keep_open, optimization=s.get("optimization", 2),
                                        criterion=s.get("criterion", 0))
         ini_path = job_dir / f"optimizer_{idx}.ini"
         ini_path.write_text(ini_text, encoding="utf-8")
         log(f"Εκκίνηση optimization στο MT5 (τρόπος διαδρομής EA {idx + 1} από {len(order)}). Μπορεί να πάρει ώρες...")
         started = time.time()
         log_state = mt5.tester_log_state(terminal)
-        outcome = mt5.run_tester(terminal, ini_path, cancel=cancel, log=log, start_grace=300, timeout=24 * 3600)
+        ready = None
+        if keep_open:
+            # Με ανοιχτό MT5: το optimization θεωρείται τελειωμένο όταν εμφανιστεί το XML (τουλάχιστον 45 δευτερόλεπτα μετά την εκκίνηση).
+            ready = lambda: (mt5.find_report(terminal, tag, started, suffixes=(".xml",)) if time.time() - started > 45 else None)
+        outcome = mt5.run_tester(terminal, ini_path, cancel=cancel, log=log, start_grace=300, timeout=24 * 3600,
+                                 report_ready=ready)
         if outcome == "cancelled":
             result["status"] = "Ακυρώθηκε"
             return result
@@ -209,6 +215,16 @@ def run_optimization(job, cancel=lambda: False, log=print):
     result["xml_path"] = str(kept)
     try:
         passes, info = parse_opt_xml(kept)
+    except EmptyResults:
+        result["status"] = "Χρειάζεται εξαγωγή"
+        result["log"] = (
+            "Το optimization τελείωσε, αλλά το MT5 έγραψε αρχείο χωρίς αποτελέσματα. Είναι γνωστό πρόβλημα του MT5 "
+            "όταν το optimization ξεκινά από εξωτερικό πρόγραμμα, και τα αποτελέσματα υπάρχουν στο παράθυρο του MT5.\n"
+            + ("Το MT5 έμεινε ανοιχτό. " if keep_open else
+               "Το MT5 έκλεισε μόνο του και τα αποτελέσματα χάθηκαν από την οθόνη. Τρέξε ξανά με τικ στο «Άφησε το MT5 ανοιχτό». ")
+            + "Στο MT5 άνοιξε το Strategy Tester, καρτέλα Optimization Results, δεξί κλικ, Export to XML, σώσε το αρχείο "
+              "και πάτα «Εισαγωγή αποτελεσμάτων .xml» στην εφαρμογή.")
+        return result
     except Exception as e:
         result["status"] = "Σφάλμα ανάγνωσης"
         result["log"] = f"Το αρχείο αποθηκεύτηκε αλλά δεν διαβάστηκε: {e}"
