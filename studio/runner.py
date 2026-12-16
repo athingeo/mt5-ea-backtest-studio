@@ -52,19 +52,23 @@ def run_job(job, cancel=lambda: False, log=print):
     report = None
     outcome = ""
     for idx in order:
-        expert_value = mt5.EA_STYLES[idx].format(rel=rel)
+        name = rel.split("\\")[-1]
+        if "{name}" in mt5.EA_STYLES[idx]:
+            mt5.ensure_root_copy(terminal, rel)
+        expert_value = mt5.EA_STYLES[idx].format(rel=rel, name=name)
         ini_text = mt5.make_tester_ini(expert_value, s["symbol"], s["timeframe"], s["date_from"], s["date_to"],
                                        f"{float(s['deposit']):.2f}", s["currency"], s["leverage"], s["model"],
                                        tag, set_name, keep_open=keep_open)
         ini_path = job_dir / f"tester_{idx}.ini"
         ini_path.write_text(ini_text, encoding="utf-8")
         result["ini_path"] = str(ini_path)
-        log(f"Εκκίνηση MT5 tester (τρόπος διαδρομής EA {idx + 1} από {len(order)})...")
+        log(f"Εκκίνηση MT5 tester (τρόπος διαδρομής EA {idx + 1} από {len(order)}): Expert={expert_value}")
         started = time.time()
         log_state = mt5.tester_log_state(terminal)
         ready = (lambda st=started: mt5.find_report(terminal, tag, st)) if keep_open else None
+        fail = mt5.make_fail_check(terminal, log_state, name, with_symbol=True)
         outcome = mt5.run_tester(terminal, ini_path, cancel=cancel, log=log,
-                                 report_ready=ready, holder=holder if keep_open else None)
+                                 report_ready=ready, holder=holder if keep_open else None, fail_check=fail)
         if outcome == "cancelled":
             result["status"] = "Ακυρώθηκε"
             return result
@@ -92,10 +96,12 @@ def run_job(job, cancel=lambda: False, log=print):
         break
 
     if not report:
+        log(mt5.describe_ea_location(terminal, rel))
         result["status"] = "Δεν ξεκίνησε" if outcome == "not_started" else "Χωρίς αναφορά"
         tail = mt5.clean_log(new_log) if new_log.strip() else mt5.tester_log_tail(terminal)
         result["log"] = ("Το MT5 δεν παρήγαγε αναφορά. Έλεγξε ότι υπάρχει ιστορικό για την περίοδο "
                          "και ότι ο λογαριασμός είναι συνδεδεμένος στο MT5.\n"
+                         + mt5.describe_ea_location(terminal, rel) + "\n"
                          + (f"Μηνύματα του tester log:\n{tail}" if tail else ""))
         return result
 
@@ -166,22 +172,26 @@ def run_optimization(job, cancel=lambda: False, log=print):
     outcome = ""
     keep_open = bool(job.get("keep_open", True))
     for idx in order:
-        expert_value = mt5.EA_STYLES[idx].format(rel=rel)
+        name = rel.split("\\")[-1]
+        if "{name}" in mt5.EA_STYLES[idx]:
+            mt5.ensure_root_copy(terminal, rel)
+        expert_value = mt5.EA_STYLES[idx].format(rel=rel, name=name)
         ini_text = mt5.make_tester_ini(expert_value, s["symbol"], s["timeframe"], s["date_from"], s["date_to"],
                                        f"{float(s['deposit']):.2f}", s["currency"], s["leverage"], s["model"],
                                        tag, set_name, keep_open=keep_open, optimization=s.get("optimization", 2),
                                        criterion=s.get("criterion", 0))
         ini_path = job_dir / f"optimizer_{idx}.ini"
         ini_path.write_text(ini_text, encoding="utf-8")
-        log(f"Εκκίνηση optimization στο MT5 (τρόπος διαδρομής EA {idx + 1} από {len(order)}). Μπορεί να πάρει ώρες...")
+        log(f"Εκκίνηση optimization στο MT5 (τρόπος διαδρομής EA {idx + 1} από {len(order)}): Expert={expert_value}. Μπορεί να πάρει ώρες...")
         started = time.time()
         log_state = mt5.tester_log_state(terminal)
         ready = None
         if keep_open:
             # Με ανοιχτό MT5: το optimization θεωρείται τελειωμένο όταν εμφανιστεί το XML (τουλάχιστον 45 δευτερόλεπτα μετά την εκκίνηση).
             ready = lambda: (mt5.find_report(terminal, tag, started, suffixes=(".xml",)) if time.time() - started > 45 else None)
+        fail = mt5.make_fail_check(terminal, log_state, name)
         outcome = mt5.run_tester(terminal, ini_path, cancel=cancel, log=log, start_grace=300, timeout=24 * 3600,
-                                 report_ready=ready)
+                                 report_ready=ready, fail_check=fail)
         if outcome == "cancelled":
             result["status"] = "Ακυρώθηκε"
             return result
@@ -202,9 +212,10 @@ def run_optimization(job, cancel=lambda: False, log=print):
         break
     if not xml:
         html = mt5.find_report(terminal, tag, time.time() - 3600 * 24)
+        log(mt5.describe_ea_location(terminal, rel))
         result["status"] = "Χωρίς αποτελέσματα"
         tail = mt5.clean_log(new_log) if new_log.strip() else mt5.tester_log_tail(terminal)
-        result["log"] = ("Το MT5 δεν έγραψε αρχείο αποτελεσμάτων optimization (XML)."
+        result["log"] = ("Το MT5 δεν έγραψε αρχείο αποτελεσμάτων optimization (XML).\n" + mt5.describe_ea_location(terminal, rel)
                          + (" Βγήκε αναφορά απλού τεστ. Έλεγξε ότι το .set έχει παραμέτρους με τικ στο Optimization." if html else "")
                          + "\nΑν το optimization έτρεξε κανονικά στο MT5, άνοιξε το MT5, πήγαινε στο Strategy Tester, "
                            "καρτέλα Optimization Results, δεξί κλικ, Export to XML, και πάτα «Εισαγωγή αποτελεσμάτων .xml» στην εφαρμογή."

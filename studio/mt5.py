@@ -18,6 +18,8 @@ EA_STYLES = [
     "{rel}.ex5",
     "Experts\\{rel}.ex5",
     "{rel}",
+    "{name}.ex5",      # το EA αντιγράφεται και στον κεντρικό φάκελο MQL5\\Experts
+    "{name}",
 ]
 EA_SUBFOLDER = "BacktestStudio"
 
@@ -180,6 +182,55 @@ def prepare_ea(ea_path, terminal_path, log=print):
     return res["rel"]
 
 
+def ea_missing(text, name):
+    """True αν το tester log λέει ότι δεν βρέθηκε το αρχείο του EA με αυτό το όνομα."""
+    n = name.lower()
+    for line in text.splitlines():
+        l = line.lower()
+        if "not found" in l and n in l:
+            return True
+    return False
+
+
+def make_fail_check(terminal_path, log_state, name, with_symbol=False, wait=15):
+    """Φτιάχνει συνάρτηση για το run_tester: True όταν το tester log λέει ότι λείπει το EA (ή το σύμβολο)
+    και 15 δευτερόλεπτα μετά δεν τρέχει ακόμα κανένας tester agent. Έτσι δεν κόβεται ένα τεστ που ξεκίνησε κανονικά."""
+    seen = {"t": None}
+
+    def check():
+        text = tester_log_since(terminal_path, log_state)
+        bad = ea_missing(text, name) or (with_symbol and diagnose_log(text) == "symbol")
+        if not bad:
+            seen["t"] = None
+            return False
+        if seen["t"] is None:
+            seen["t"] = time.time()
+        if process_running("metatester64.exe") is True:
+            return False
+        return time.time() - seen["t"] >= wait
+    return check
+
+
+def ensure_root_copy(terminal_path, rel):
+    """Αντιγράφει το μεταγλωττισμένο EA και στον φάκελο MQL5\\Experts (για τις μορφές διαδρομής χωρίς υποφάκελο)."""
+    data = find_data_dir(terminal_path)
+    src = data / "MQL5" / "Experts" / f"{rel}.ex5"
+    dst = data / "MQL5" / "Experts" / Path(rel.replace("\\", "/")).name
+    dst = dst.with_suffix(".ex5")
+    if src.is_file():
+        shutil.copy2(src, dst)
+
+
+def describe_ea_location(terminal_path, rel):
+    """Κείμενο για το Log: πού περιμένει η εφαρμογή το EA και αν υπάρχει εκεί."""
+    data = find_data_dir(terminal_path)
+    if data is None:
+        return "Φάκελος δεδομένων MT5: δεν βρέθηκε."
+    f = data / "MQL5" / "Experts" / f"{rel}.ex5"
+    mode = "φορητό αντίγραφο" if is_portable_copy(terminal_path) else "κανονική εγκατάσταση"
+    return f"MT5: {terminal_path} ({mode}). Φάκελος δεδομένων: {data}. Αρχείο EA: {f} ({'υπάρχει' if f.is_file() else 'ΔΕΝ υπάρχει'})."
+
+
 def copy_set_file(set_path, terminal_path):
     """Αντιγράφει αρχείο .set στο MQL5\\Profiles\\Tester. Επιστρέφει μόνο το όνομα αρχείου."""
     data = find_data_dir(terminal_path)
@@ -339,7 +390,7 @@ def list_symbols(terminal_path):
 
 
 def run_tester(terminal_path, ini_path, cancel=lambda: False, start_grace=180, timeout=4 * 3600, log=print,
-               report_ready=None, holder=None):
+               report_ready=None, holder=None, fail_check=None):
     """Ξεκινά το MT5 με το αρχείο ρυθμίσεων και περιμένει.
     Επιστρέφει: finished, not_started, timeout ή cancelled.
     Με report_ready (λειτουργία «άφησε το MT5 ανοιχτό») το MT5 δεν κλείνει μόνο του.
@@ -358,6 +409,7 @@ def run_tester(terminal_path, ini_path, cancel=lambda: False, start_grace=180, t
     last_check = 0.0
     seen_size = None
     seen_since = 0.0
+    last_fail_check = 0.0
 
     def stop():
         try:
@@ -375,6 +427,15 @@ def run_tester(terminal_path, ini_path, cancel=lambda: False, start_grace=180, t
             return "cancelled"
         if proc.poll() is not None:
             return "finished"
+        if fail_check is not None and time.time() - t0 < 120 and time.time() - last_fail_check > 3:
+            last_fail_check = time.time()
+            try:
+                failed = fail_check()
+            except Exception:
+                failed = False
+            if failed:
+                stop()
+                return "failed"
         if report_ready is not None:
             rp = report_ready()
             if rp:
