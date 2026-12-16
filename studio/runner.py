@@ -66,7 +66,8 @@ def run_job(job, cancel=lambda: False, log=print):
         started = time.time()
         log_state = mt5.tester_log_state(terminal)
         ready = (lambda st=started: mt5.find_report(terminal, tag, st)) if keep_open else None
-        fail = mt5.make_fail_check(terminal, log_state, name, with_symbol=True)
+        term_state = mt5.terminal_log_state(terminal)
+        fail = mt5.make_fail_check(terminal, log_state, name, with_symbol=True, term_state=term_state)
         outcome = mt5.run_tester(terminal, ini_path, cancel=cancel, log=log,
                                  report_ready=ready, holder=holder if keep_open else None, fail_check=fail)
         if outcome == "cancelled":
@@ -76,6 +77,10 @@ def run_job(job, cancel=lambda: False, log=print):
         if report:
             result["ea_style"] = idx
             break
+        if mt5.diagnose_log(mt5.terminal_log_since(terminal, term_state)) == "auth":
+            result["status"] = "Χωρίς σύνδεση"
+            result["log"] = mt5.AUTH_MESSAGE
+            return result
         new_log = mt5.tester_log_since(terminal, log_state)
         diag = mt5.diagnose_log(new_log)
         if diag == "symbol":
@@ -189,7 +194,8 @@ def run_optimization(job, cancel=lambda: False, log=print):
         if keep_open:
             # Με ανοιχτό MT5: το optimization θεωρείται τελειωμένο όταν εμφανιστεί το XML (τουλάχιστον 45 δευτερόλεπτα μετά την εκκίνηση).
             ready = lambda: (mt5.find_report(terminal, tag, started, suffixes=(".xml",)) if time.time() - started > 45 else None)
-        fail = mt5.make_fail_check(terminal, log_state, name)
+        term_state = mt5.terminal_log_state(terminal)
+        fail = mt5.make_fail_check(terminal, log_state, name, term_state=term_state)
         outcome = mt5.run_tester(terminal, ini_path, cancel=cancel, log=log, start_grace=300, timeout=24 * 3600,
                                  report_ready=ready, fail_check=fail)
         if outcome == "cancelled":
@@ -199,6 +205,10 @@ def run_optimization(job, cancel=lambda: False, log=print):
         if xml:
             result["ea_style"] = idx
             break
+        if mt5.diagnose_log(mt5.terminal_log_since(terminal, term_state)) == "auth":
+            result["status"] = "Χωρίς σύνδεση"
+            result["log"] = mt5.AUTH_MESSAGE
+            return result
         new_log = mt5.tester_log_since(terminal, log_state)
         diag = mt5.diagnose_log(new_log)
         if diag == "symbol":

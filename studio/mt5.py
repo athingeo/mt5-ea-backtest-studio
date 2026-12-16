@@ -192,14 +192,15 @@ def ea_missing(text, name):
     return False
 
 
-def make_fail_check(terminal_path, log_state, name, with_symbol=False, wait=15):
+def make_fail_check(terminal_path, log_state, name, with_symbol=False, wait=15, term_state=None):
     """Φτιάχνει συνάρτηση για το run_tester: True όταν το tester log λέει ότι λείπει το EA (ή το σύμβολο)
     και 15 δευτερόλεπτα μετά δεν τρέχει ακόμα κανένας tester agent. Έτσι δεν κόβεται ένα τεστ που ξεκίνησε κανονικά."""
     seen = {"t": None}
 
     def check():
         text = tester_log_since(terminal_path, log_state)
-        bad = ea_missing(text, name) or (with_symbol and diagnose_log(text) == "symbol")
+        bad = (ea_missing(text, name) or (with_symbol and diagnose_log(text) == "symbol")
+               or diagnose_log(terminal_log_since(terminal_path, term_state)) == "auth")
         if not bad:
             seen["t"] = None
             return False
@@ -345,9 +346,46 @@ def tester_log_since(terminal_path, state):
     return raw.decode("utf-8", errors="ignore")
 
 
+def terminal_log_since(terminal_path, state):
+    """Κείμενο που προστέθηκε στο γενικό log του MT5 (φάκελος logs) μετά από το state."""
+    data = find_data_dir(terminal_path)
+    d = data / "logs" if data else None
+    if not d or not d.is_dir():
+        return ""
+    logs = sorted(d.glob("*.log"), key=lambda p: p.stat().st_mtime)
+    if not logs:
+        return ""
+    newest = logs[-1]
+    start = state[1] if state and Path(state[0]) == newest else 0
+    try:
+        raw = newest.read_bytes()[start:]
+    except Exception:
+        return ""
+    if raw[:2] == b"\xff\xfe":
+        return raw.decode("utf-16", errors="ignore")
+    if start % 2:
+        raw = raw[1:]
+    if b"\x00" in raw[:200]:
+        return raw.decode("utf-16-le", errors="ignore")
+    return raw.decode("utf-8", errors="ignore")
+
+
+def terminal_log_state(terminal_path):
+    data = find_data_dir(terminal_path)
+    d = data / "logs" if data else None
+    logs = sorted(d.glob("*.log"), key=lambda p: p.stat().st_mtime) if d and d.is_dir() else []
+    return (str(logs[-1]), logs[-1].stat().st_size) if logs else None
+
+
+AUTH_MESSAGE = ("Το MT5 δεν μπορεί να συνδεθεί στον λογαριασμό (Invalid account ή λάθος στοιχεία). Χωρίς σύνδεση δεν γίνονται τεστ. "
+                "Άνοιξε το MT5, συνδέσου με έναν ενεργό ή demo λογαριασμό του ίδιου broker και ξαναδοκίμασε.")
+
+
 def diagnose_log(text):
-    """Επιστρέφει symbol, ea_not_found ή None από το κείμενο του tester log."""
+    """Επιστρέφει auth, symbol, ea_not_found ή None από το κείμενο του log."""
     t = text.lower()
+    if "authorization on" in t and "failed" in t:
+        return "auth"
     if "cannot select symbol" in t or ("symbol" in t and "not exist" in t):
         return "symbol"
     if "not found" in t and ".ex5" in t:
