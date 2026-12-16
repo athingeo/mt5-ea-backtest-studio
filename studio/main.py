@@ -255,6 +255,23 @@ class CopyWorker(QThread):
             self.done.emit("", str(e))
 
 
+class CompileWorker(QThread):
+    done = Signal(int, object)
+
+    def __init__(self, jobs, terminal):
+        super().__init__()
+        self.jobs = jobs          # λίστα (γραμμή, διαδρομή .mq5)
+        self.terminal = terminal
+
+    def run(self):
+        for row, path in self.jobs:
+            try:
+                res = mt5.compile_ea(path, self.terminal, log=lambda m: None)
+            except Exception as e:
+                res = {"ok": False, "errors": None, "warnings": None, "text": str(e), "ex5": "", "ex5_copy": ""}
+            self.done.emit(row, res)
+
+
 class OptWorker(QThread):
     message = Signal(str)
     done = Signal(object)
@@ -448,10 +465,16 @@ class MainWindow(QMainWindow):
         setb = QPushButton("Αρχείο .set για το επιλεγμένο")
         setb.setObjectName("secondary")
         setb.clicked.connect(self.pick_set)
+        comp = QPushButton("Έλεγχος μεταγλώττισης (.mq5)")
+        comp.setObjectName("secondary")
+        comp.setToolTip("Μεταγλωττίζει τα .mq5 της λίστας με το MetaEditor και δείχνει σφάλματα και προειδοποιήσεις, χωρίς να τρέξει τεστ. "
+                        "Αν δεν επιλέξεις γραμμή, ελέγχονται όλα τα .mq5. Το .ex5 που βγαίνει αποθηκεύεται δίπλα στο .mq5.")
+        comp.clicked.connect(self.compile_selected)
+        self.compile_btn = comp
         rem = QPushButton("Αφαίρεση επιλεγμένου")
         rem.setObjectName("secondary")
         rem.clicked.connect(self.remove_ea)
-        for b in (add, setb, rem):
+        for b in (add, setb, comp, rem):
             top.addWidget(b)
         top.addStretch()
         layout.addLayout(top)
@@ -498,6 +521,42 @@ class MainWindow(QMainWindow):
             self.queue.setItem(r, 0, QTableWidgetItem(p))
             self.queue.setItem(r, 1, QTableWidgetItem(""))
             self.queue.setItem(r, 2, QTableWidgetItem("Στην ουρά"))
+
+    def compile_selected(self):
+        if self._busy():
+            return
+        terminal = self.terminal_combo.currentData()
+        if not terminal:
+            QMessageBox.warning(self, "Χωρίς MT5", "Πρόσθεσε πρώτα ένα MT5 από την καρτέλα MT5 Terminals.")
+            return
+        r = self.queue.currentRow()
+        rows = [r] if r >= 0 else range(self.queue.rowCount())
+        jobs = [(i, self.queue.item(i, 0).text()) for i in rows if self.queue.item(i, 0).text().lower().endswith(".mq5")]
+        if not jobs:
+            QMessageBox.information(self, "Μεταγλώττιση", "Δεν υπάρχει αρχείο .mq5 στη λίστα. Τα .ex5 είναι ήδη μεταγλωττισμένα.")
+            return
+        self.compile_btn.setEnabled(False)
+        for i, _p in jobs:
+            self.queue.item(i, 2).setText("Μεταγλώττιση...")
+        self.compile_worker = CompileWorker(jobs, terminal)
+        self.compile_worker.done.connect(self._compile_done)
+        self.compile_worker.finished.connect(lambda: self.compile_btn.setEnabled(True))
+        self.compile_worker.start()
+
+    def _compile_done(self, row, res):
+        item = self.queue.item(row, 2)
+        name = Path(self.queue.item(row, 0).text()).name
+        if res["ok"]:
+            w = res.get("warnings")
+            msg = "Μεταγλώττιση OK" + (f" ({w} προειδοποιήσεις)" if w else "")
+            if res.get("ex5_copy"):
+                msg += f". Το .ex5 αποθηκεύτηκε: {res['ex5_copy']}"
+            item.setText(msg)
+            self.log.appendPlainText(f"{name}: {msg}")
+        else:
+            item.setText("Η μεταγλώττιση απέτυχε. Δες το Log.")
+            self.log.appendPlainText(f"{name}: η μεταγλώττιση απέτυχε.\n{res['text'][-1800:]}")
+            QMessageBox.warning(self, f"Μεταγλώττιση: {name}", res["text"][-1500:] or "Άγνωστο σφάλμα.")
 
     def pick_set(self):
         r = self.queue.currentRow()

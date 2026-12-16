@@ -106,41 +106,78 @@ def find_metaeditor(terminal_path):
     return None
 
 
+def compile_ea(ea_path, terminal_path, log=print):
+    """Μεταγλωττίζει ένα .mq5 με το MetaEditor του MT5, μέσα στον φάκελο δεδομένων (ώστε να βρίσκονται τα include).
+    Επιστρέφει dict: ok, ex5 (διαδρομή), errors, warnings (αριθμοί ή None), text (log του MetaEditor), rel."""
+    data = find_data_dir(terminal_path)
+    if data is None:
+        raise RuntimeError("Δεν βρέθηκε ο φάκελος δεδομένων αυτού του MT5. Άνοιξε το MT5 μία φορά κανονικά και ξαναδοκίμασε.")
+    ea = Path(ea_path)
+    if ea.suffix.lower() != ".mq5":
+        raise ValueError("Η μεταγλώττιση θέλει αρχείο .mq5.")
+    metaeditor = find_metaeditor(terminal_path)
+    if not metaeditor:
+        raise FileNotFoundError("Δεν βρέθηκε το MetaEditor δίπλα στο MT5. Χρειάζεται για αρχεία .mq5.")
+    experts = data / "MQL5" / "Experts" / EA_SUBFOLDER
+    experts.mkdir(parents=True, exist_ok=True)
+    base = safe_name(ea.stem)
+    source = experts / f"{base}.mq5"
+    shutil.copy2(ea, source)
+    for inc in ea.parent.glob("*.mqh"):          # τοπικά αρχεία include δίπλα στο .mq5
+        try:
+            shutil.copy2(inc, experts / inc.name)
+        except OSError:
+            pass
+    compiled = experts / f"{base}.ex5"
+    if compiled.exists():
+        compiled.unlink()
+    logfile = experts / f"{base}_compile.log"
+    if logfile.exists():
+        logfile.unlink()
+    args = [str(metaeditor)]
+    if is_portable_copy(terminal_path):
+        args.append("/portable")
+    args += [f"/compile:{source}", f"/log:{logfile}"]
+    started = time.time()
+    subprocess.run(args, capture_output=True, text=True, timeout=300, creationflags=NO_WINDOW)
+    text = read_text_any(logfile) if logfile.exists() else ""
+    m = re.search(r"(\d+)\s+error", text)
+    errors = int(m.group(1)) if m else None
+    m = re.search(r"(\d+)\s+warning", text)
+    warnings = int(m.group(1)) if m else None
+    fresh = compiled.exists() and compiled.stat().st_mtime >= started - 2
+    ok = fresh and errors in (0, None)
+    ex5_copy = ""
+    if ok:
+        try:                                      # αντίγραφο .ex5 δίπλα στο αρχικό .mq5
+            shutil.copy2(compiled, ea.with_suffix(".ex5"))
+            ex5_copy = str(ea.with_suffix(".ex5"))
+        except OSError:
+            pass
+        log(f"Μεταγλώττιση OK: {compiled.name}")
+    return {"ok": ok, "ex5": str(compiled) if fresh else "", "ex5_copy": ex5_copy, "errors": errors,
+            "warnings": warnings, "text": text, "rel": f"{EA_SUBFOLDER}\\{base}"}
+
+
 def prepare_ea(ea_path, terminal_path, log=print):
     """Αντιγράφει (ή μεταγλωττίζει) το EA στον φάκελο δεδομένων του MT5.
     Επιστρέφει το σχετικό όνομα χωρίς επέκταση, π.χ. BacktestStudio\\MyEA."""
     data = find_data_dir(terminal_path)
     if data is None:
         raise RuntimeError("Δεν βρέθηκε ο φάκελος δεδομένων αυτού του MT5. Άνοιξε το MT5 μία φορά κανονικά και ξαναδοκίμασε.")
-    experts = data / "MQL5" / "Experts" / EA_SUBFOLDER
-    experts.mkdir(parents=True, exist_ok=True)
     ea = Path(ea_path)
     base = safe_name(ea.stem)
     if ea.suffix.lower() == ".ex5":
+        experts = data / "MQL5" / "Experts" / EA_SUBFOLDER
+        experts.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ea, experts / f"{base}.ex5")
         return f"{EA_SUBFOLDER}\\{base}"
     if ea.suffix.lower() != ".mq5":
         raise ValueError("Το EA πρέπει να είναι αρχείο .ex5 ή .mq5.")
-    metaeditor = find_metaeditor(terminal_path)
-    if not metaeditor:
-        raise FileNotFoundError("Δεν βρέθηκε το MetaEditor δίπλα στο MT5. Χρειάζεται για αρχεία .mq5.")
-    source = experts / f"{base}.mq5"
-    shutil.copy2(ea, source)
-    compiled = experts / f"{base}.ex5"
-    if compiled.exists():
-        compiled.unlink()
-    logfile = experts / f"{base}_compile.log"
-    started = time.time()
-    subprocess.run([str(metaeditor), f"/compile:{source}", f"/log:{logfile}"],
-                   capture_output=True, text=True, timeout=300, creationflags=NO_WINDOW)
-    text = read_text_any(logfile) if logfile.exists() else ""
-    m = re.search(r"(\d+)\s+error", text)
-    errors = int(m.group(1)) if m else None
-    ok = compiled.exists() and compiled.stat().st_mtime >= started - 2 and (errors in (0, None))
-    if not ok:
-        raise RuntimeError("Η μεταγλώττιση του .mq5 απέτυχε.\n" + text[-1800:])
-    log(f"Μεταγλώττιση OK: {compiled.name}")
-    return f"{EA_SUBFOLDER}\\{base}"
+    res = compile_ea(ea, terminal_path, log)
+    if not res["ok"]:
+        raise RuntimeError("Η μεταγλώττιση του .mq5 απέτυχε.\n" + res["text"][-1800:])
+    return res["rel"]
 
 
 def copy_set_file(set_path, terminal_path):
