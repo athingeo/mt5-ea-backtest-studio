@@ -11,6 +11,39 @@ from .report import parse_report
 from .optimizer import EmptyResults, parse_opt_xml
 
 
+_START_FAIL_WORDS = ("initialization failed", "init failed", "initialization", "failed", "cannot", "can't",
+                     "error", "stopped", "invalid", "not exist", "unknown")
+
+
+def report_not_started(parsed):
+    """True όταν η αναφορά είναι άδεια επειδή το τεστ δεν έτρεξε ποτέ.
+    Το MT5 γράφει τότε αρχική κατάθεση 0.00, 0 ράβδους και καμία συμφωνία."""
+    initial = parsed.get("initial_deposit")
+    return initial is not None and initial <= 0 and not parsed.get("deals")
+
+
+def not_started_message(log_text):
+    """Μήνυμα για τεστ που δεν ξεκίνησε, με τις γραμμές του tester log που μοιάζουν με αιτία."""
+    msg = ("Το τεστ δεν έτρεξε καθόλου: η αναφορά έχει 0 ράβδους και αρχική κατάθεση 0.00. "
+           "Συνήθως ο EA σταματά στην εκκίνηση. Συχνές αιτίες:\n"
+           "1. Λάθος όνομα συμβόλου μέσα στα inputs του ίδιου του EA (π.χ. InpSymbols=EURUSD ενώ ο broker έχει EURUSD.i).\n"
+           "2. Δείκτης ή αρχείο που δεν φορτώνει.\n"
+           "3. Αρχείο .set με λάθος τιμές.\n"
+           "Άνοιξε τα inputs του EA στο MT5, διόρθωσέ τα, σώσε νέο .set και ξαναδοκίμασε.")
+    lines = []
+    for raw in (log_text or "").splitlines():
+        line = raw.strip()
+        low = line.lower()
+        if line and any(w in low for w in _START_FAIL_WORDS) and "farm" not in low and "cloud" not in low:
+            parts = line.split("\t")
+            lines.append(" ".join(x.strip() for x in parts[2:]) if len(parts) >= 4 else line)
+    if lines:
+        msg += "\nΓραμμές από το Log του tester που ίσως δείχνουν την αιτία:\n" + "\n".join(lines[-8:])
+    else:
+        msg += "\nΤο Log του tester δεν έγραψε σαφή αιτία. Άνοιξέ το στο MT5 (Strategy Tester, καρτέλα Journal)."
+    return msg
+
+
 def run_job(job, cancel=lambda: False, log=print):
     """job: dict με terminal, ea, set_file, settings, rules, ea_style.
     Επιστρέφει dict: status, report_path, metrics, verdict, log, ea_style, ini_path."""
@@ -117,6 +150,15 @@ def run_job(job, cancel=lambda: False, log=print):
     result["report_path"] = str(kept)
     try:
         parsed = parse_report(kept)
+    except Exception as e:
+        result["status"] = "Σφάλμα ανάγνωσης"
+        result["log"] = f"Η αναφορά αποθηκεύτηκε αλλά δεν διαβάστηκε: {e}"
+        return result
+    if report_not_started(parsed):
+        result["status"] = "Ο EA δεν ξεκίνησε"
+        result["log"] = not_started_message(mt5.tester_log_since(terminal, log_state))
+        return result
+    try:
         metrics = analyze(parsed, job["rules"])
     except Exception as e:
         result["status"] = "Σφάλμα ανάγνωσης"
@@ -134,6 +176,8 @@ def run_job(job, cancel=lambda: False, log=print):
 
 def analyze_existing(report_path, rules, equity_path=None):
     parsed = parse_report(report_path)
+    if report_not_started(parsed):
+        return {"error": not_started_message("")}, parsed["meta"]
     return analyze(parsed, rules, equity_path), parsed["meta"]
 
 
